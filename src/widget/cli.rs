@@ -30,6 +30,10 @@ pub struct Cli {
     #[arg(long, value_enum)]
     pub vendor: Option<Vendor>,
 
+    /// macOS Claude Keychain access. Only a one-shot query can request a dialog.
+    #[arg(long, value_enum, default_value = "silent", conflicts_with = "watch")]
+    pub keychain: crate::anthropic::creds::KeychainAccess,
+
     /// Optional icon prepended to the bar text (Nerd Font glyph / emoji /
     /// Pango span). claudebar `--icon`.
     #[arg(long)]
@@ -214,6 +218,33 @@ fn is_stdout_tty() -> bool {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn keychain_dialogs_require_an_explicit_one_shot_request() {
+        use crate::anthropic::creds::KeychainAccess;
+        for flags in [
+            vec![],
+            vec!["--json"],
+            vec!["--watch", "5"],
+            vec!["--keychain", "silent"],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("ai-usagebar").chain(flags)).unwrap();
+            assert_eq!(cli.keychain, KeychainAccess::Silent);
+        }
+        let args = [
+            "ai-usagebar",
+            "--vendor",
+            "anthropic",
+            "--json",
+            "--keychain",
+            "authorize",
+        ];
+        assert_eq!(
+            Cli::try_parse_from(args).unwrap().keychain,
+            KeychainAccess::Authorize
+        );
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--watch", "5"])).is_err());
+    }
 
     #[test]
     fn defaults_match_claudebar() {

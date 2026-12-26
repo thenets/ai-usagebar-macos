@@ -188,6 +188,7 @@ private func parseSnapshot(_ snap: [String: Any], vendor: String) -> Snapshot? {
 enum EngineReading: Equatable {
     case snapshot(Snapshot, staleAge: Int?)
     case unavailable(String)
+    case keychainRequired
 
     private static let staleLifetime = 120
 
@@ -199,6 +200,7 @@ enum EngineReading: Equatable {
         let cacheAgeSeconds: Int?
         let sessionVerified: Bool?
         let clearSnapshot: Bool?
+        let keychainRequired: Bool?
         let lastError: Failure?
         let text: String?
     }
@@ -210,7 +212,9 @@ enum EngineReading: Equatable {
         guard let metadata = try? decoder.decode(Metadata.self, from: data) else {
             return unavailable
         }
-        guard metadata.clearSnapshot != true else { return unavailable }
+        if metadata.clearSnapshot == true {
+            return vendor == "anthropic" && metadata.keychainRequired == true ? .keychainRequired : unavailable
+        }
         guard let document = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return unavailable
         }
@@ -244,7 +248,7 @@ enum EngineReading: Equatable {
             return .seconds(Self.staleLifetime - staleAge)
         case .snapshot:
             return .seconds(refreshInterval + Double(engineTimeout))
-        case .unavailable:
+        case .unavailable, .keychainRequired:
             return .zero
         }
     }
@@ -376,7 +380,7 @@ func readEngineOutput(from fd: Int32, before deadline: DispatchTime, limit: Int)
         let now = DispatchTime.now().uptimeNanoseconds
         guard now < deadline.uptimeNanoseconds else { return nil }
         let remaining = deadline.uptimeNanoseconds - now
-        let timeout = Int32(clamping: (remaining - 1) / 1_000_000 + 1)
+        let timeout: Int32 = deadline == .distantFuture ? -1 : Int32(clamping: (remaining - 1) / 1_000_000 + 1)
         let ready = poll(&descriptor, 1, timeout)
         if ready == -1 && errno == EINTR { continue }
         guard ready > 0 else { return nil }
@@ -389,10 +393,49 @@ func readEngineOutput(from fd: Int32, before deadline: DispatchTime, limit: Int)
     }
 }
 
-private func readUsage(from executable: String, vendor: String) -> EngineReading {
+enum EngineRequest: Equatable {
+    case poll(String)
+    case authorizeClaude
+
+    var vendor: String {
+        if case .poll(let name) = self { return name }
+        return "anthropic"
+    }
+
+    var arguments: [String] {
+        var args = ["--vendor", vendor, "--json"]
+        // An older engine must reject the new flag before touching Keychain.
+        if vendor == "anthropic" {
+            args += ["--keychain", self == .authorizeClaude ? "authorize" : "silent"]
+        }
+        return args
+    }
+
+    var deadline: DispatchTime {
+        // A person answering the system dialog can take as long as needed.
+        self == .authorizeClaude ? .distantFuture : .now() + .seconds(engineTimeout)
+    }
+}
+
+struct EnginePolls {
+    private(set) var pending: [String: EngineRequest] = [:]
+
+    mutating func begin(_ request: EngineRequest) -> Bool {
+        guard pending[request.vendor] == nil else { return false }
+        pending[request.vendor] = request
+        return true
+    }
+
+    mutating func finish(_ vendor: String) {
+        pending.removeValue(forKey: vendor)
+    }
+}
+
+func readUsage(from executable: String, request: EngineRequest) -> EngineReading {
+    let vendor = request.vendor
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
-    process.arguments = ["--vendor", vendor, "--json"]
+    process.arguments = request.arguments
     var environment = ProcessInfo.processInfo.environment
     environment["PATH"] = systemPath
     process.environment = environment
@@ -401,7 +444,7 @@ private func readUsage(from executable: String, vendor: String) -> EngineReading
     process.standardError = FileHandle.nullDevice
     let exited = DispatchSemaphore(value: 0)
     process.terminationHandler = { _ in exited.signal() }
-    let deadline = DispatchTime.now() + .seconds(engineTimeout)
+    let deadline = request.deadline
     do {
         try process.run()
     } catch {
@@ -409,7 +452,7 @@ private func readUsage(from executable: String, vendor: String) -> EngineReading
     }
     guard let data = readEngineOutput(from: pipe.fileHandleForReading.fileDescriptor,
                                       before: deadline, limit: 1_048_576),
-          exited.wait(timeout: deadline) == .success else {
+          exited.wait(timeout: min(deadline, .now() + .seconds(engineTimeout))) == .success else {
         if process.isRunning { process.terminate() }
         return .unavailable("ai-usagebar exceeded its time or output limit for \(vendorDisplayName(vendor)).")
     }
@@ -477,21 +520,27 @@ func openSettingsWindow() {
 struct UsageReadings {
     private(set) var snapshots: [String: Snapshot] = [:]
     private(set) var failures: [String: String] = [:]
+    private(set) var needsClaudeAccess = false
     private var expirations: [String: ContinuousClock.Instant] = [:]
 
     var nextExpiry: ContinuousClock.Instant? { expirations.values.min() }
 
     mutating func apply(_ reading: EngineReading, vendor: String,
                         receivedAt: ContinuousClock.Instant, interval: Double) {
+        if vendor == "anthropic" { needsClaudeAccess = reading == .keychainRequired }
         switch reading {
         case .snapshot(let snapshot, _):
             snapshots[vendor] = snapshot
             failures.removeValue(forKey: vendor)
             expirations[vendor] = receivedAt + reading.validFor(refreshInterval: interval)
-        case .unavailable(let message):
+        case .unavailable, .keychainRequired:
             snapshots.removeValue(forKey: vendor)
             expirations.removeValue(forKey: vendor)
-            failures[vendor] = message
+            if case .unavailable(let message) = reading {
+                failures[vendor] = message
+            } else {
+                failures[vendor] = "Claude needs Keychain access."
+            }
         }
     }
 
@@ -518,7 +567,10 @@ final class UsageModel: ObservableObject {
     private var binaryPath: String?
     private var engine: UsageEngine?
     private var engineGeneration = UUID()
-    private var pending = 0
+    @Published private var polls = EnginePolls()
+    var needsClaudeAccess: Bool { readings.needsClaudeAccess }
+    var authorizingClaude: Bool { polls.pending["anthropic"] == .authorizeClaude }
+    var claudeBusy: Bool { polls.pending["anthropic"] != nil }
     private var expirationTask: Task<Void, Never>?
     private let vendors = ["anthropic", "openai"]
 
@@ -554,19 +606,29 @@ final class UsageModel: ObservableObject {
     }
 
     func refresh() {
+        run(vendors.map(EngineRequest.poll))
+    }
+
+    func authorizeClaude() {
+        guard needsClaudeAccess else { return }
+        run([.authorizeClaude])
+    }
+
+    private func run(_ requests: [EngineRequest]) {
         updateEngine()
         guard let engine else {
             errorText = "No trusted ai-usagebar executable found. Check the binary path in Settings."
             return
         }
-        guard pending == 0 else { return }
-        pending = vendors.count
-        if snapshots.isEmpty { errorText = nil }
         let generation = engineGeneration
-
-        for vendor in vendors {
+        for request in requests {
+            // Don't transfer an authorization click to a replacement executable.
+            if request == .authorizeClaude && !needsClaudeAccess { continue }
+            guard polls.begin(request) else { continue }
+            if snapshots.isEmpty { errorText = nil }
+            let vendor = request.vendor
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                let reading = readUsage(from: engine.executable, vendor: vendor)
+                let reading = readUsage(from: engine.executable, request: request)
                 let receivedAt = ContinuousClock().now
                 Task { @MainActor in
                     self?.finish(reading, vendor: vendor, generation: generation, receivedAt: receivedAt)
@@ -589,10 +651,10 @@ final class UsageModel: ObservableObject {
 
     private func finish(_ reading: EngineReading, vendor: String, generation: UUID,
                         receivedAt: ContinuousClock.Instant) {
-        pending -= 1
+        polls.finish(vendor)
         updateEngine()
         guard generation == engineGeneration else {
-            if pending == 0 { refresh() }
+            refresh()
             return
         }
         let interval = refreshInterval(DEF.double(forKey: "interval"))
@@ -602,7 +664,7 @@ final class UsageModel: ObservableObject {
 
     private func expireSnapshots() {
         readings.expire(at: ContinuousClock().now)
-        errorText = snapshots.isEmpty && pending == 0 ? vendors.compactMap { readings.failures[$0] }.last : nil
+        errorText = snapshots.isEmpty && polls.pending.isEmpty ? vendors.compactMap { readings.failures[$0] }.last : nil
 
         expirationTask?.cancel()
         guard let next = readings.nextExpiry else { return }
@@ -805,6 +867,11 @@ struct UsagePopover: View {
 
     @ViewBuilder private var content: some View {
         let vendors = model.snapshots.keys.sorted()
+        if model.needsClaudeAccess {
+            MenuButton(title: model.authorizingClaude ? "Waiting for Keychain…" : "Authorize Claude…",
+                       systemImage: "key") { model.authorizeClaude() }
+                .disabled(model.claudeBusy)
+        }
         if !vendors.isEmpty {
             ForEach(vendors, id: \.self) { key in
                 if let s = model.snapshots[key] {
@@ -812,6 +879,8 @@ struct UsagePopover: View {
                         .padding(.bottom, vendors.last == key ? 0 : 4)
                 }
             }
+        } else if model.needsClaudeAccess {
+            Text("Claude needs Keychain access to read usage.").font(.caption)
         } else if let e = model.errorText {
             Label(e, systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)

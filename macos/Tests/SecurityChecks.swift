@@ -37,6 +37,24 @@ struct SecurityChecks {
             assert(replacement != original)
         }
 
+        // Exercise the real subprocess and pipe with synthetic responses.
+        let script = """
+        #!/bin/sh
+        case "$*" in
+          "--vendor anthropic --json --keychain silent")
+            echo '{"clear_snapshot":true,"keychain_required":true}' ;;
+          "--vendor anthropic --json --keychain authorize")
+            echo '{"vendor":"anthropic","stale":false,"snapshot":{"weekly":{"utilization_pct":42}}}' ;;
+          *) exit 1 ;;
+        esac
+        """
+        try Data(script.utf8).write(to: executable)
+        assert(readUsage(from: executable.path, request: .poll("anthropic")) == .keychainRequired)
+        guard case .snapshot(let granted, _) = readUsage(from: executable.path, request: .authorizeClaude) else {
+            preconditionFailure("Authorized response was rejected")
+        }
+        assert(granted.weekly.pct == 42)
+
         try fm.setAttributes([.posixPermissions: 0o770], ofItemAtPath: temp.path)
         assert(trustedExecutable(at: link.path) == nil)
 
@@ -68,7 +86,29 @@ struct SecurityChecks {
         assert(refreshInterval(30) == 30)
         assert(refreshInterval(100_000) == 3600)
 
+        testKeychainRequests()
         try testEngineReadings()
+    }
+
+    static func testKeychainRequests() {
+        let poll = EngineRequest.poll("anthropic")
+        let authorize = EngineRequest.authorizeClaude
+        assert(poll.arguments == ["--vendor", "anthropic", "--json", "--keychain", "silent"])
+        assert(poll.deadline != .distantFuture)
+        assert(authorize.arguments == ["--vendor", "anthropic", "--json", "--keychain", "authorize"])
+        assert(authorize.deadline == .distantFuture)
+        var requests = EnginePolls()
+        assert(requests.begin(authorize))
+        for _ in 0..<25 {
+            assert(!requests.begin(poll))
+            assert(!requests.begin(authorize))
+            assert(requests.begin(.poll("openai")))
+            assert(requests.pending["openai"]?.arguments == ["--vendor", "openai", "--json"])
+            requests.finish("openai")
+        }
+        requests.finish("anthropic")
+        assert(requests.begin(poll))
+        assert(requests.pending["anthropic"] == poll)
     }
 
     static func testEngineReadings() throws {
@@ -135,6 +175,18 @@ struct SecurityChecks {
         readings.apply(codex, vendor: "openai", receivedAt: firstReceived, interval: 30)
         readings.apply(fresh, vendor: vendor, receivedAt: firstReceived, interval: 30)
         assert(readings.snapshots.count == 2)
+        let blockedData = try JSONSerialization.data(withJSONObject: ["clear_snapshot": true, "keychain_required": true])
+        let blocked = EngineReading.decode(blockedData, vendor: vendor)
+        assert(blocked == .keychainRequired)
+        assert(EngineReading.decode(blockedData, vendor: "openai") != .keychainRequired)
+        readings.apply(blocked, vendor: vendor, receivedAt: firstReceived, interval: 30)
+        assert(readings.needsClaudeAccess)
+        assert(readings.snapshots[vendor] == nil)
+        readings.apply(codex, vendor: "openai", receivedAt: firstReceived, interval: 30)
+        assert(readings.needsClaudeAccess)
+        assert(readings.snapshots["openai"]?.weekly.pct == 24)
+        readings.apply(fresh, vendor: vendor, receivedAt: firstReceived, interval: 30)
+        assert(!readings.needsClaudeAccess)
         readings.apply(unavailable, vendor: vendor, receivedAt: firstReceived, interval: 30)
         assert(readings.snapshots[vendor] == nil)
         assert(readings.failures[vendor] != nil)

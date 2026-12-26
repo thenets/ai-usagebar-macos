@@ -17,7 +17,8 @@ Each provider has a separate `allow_token_refresh` setting. Enabling it permits 
 
 - [x] Reuse fresh snapshots and display labels before loading credentials. Keep file-backed OAuth profiles and the Claude Keychain cache separate. Reject snapshots older than a changed credential file. Limit stale fallback to seven days.
 - [x] Persist HTTP 429 cooldowns across processes, including when there is no cached data. Respect Retry-After dates and durations within one minute to one hour. Use five minutes if the header is missing or invalid.
-- [x] Limit the menu bar to one polling cycle at a time and publish each provider independently. Bound each vendor process to 30 seconds of waiting and 1 MiB of output.
+- [x] Allow one request per provider at a time. Limit background processes to 30 seconds and all output to 1 MiB per request.
+- [x] Disable Keychain dialogs during background work. Only explicit authorization may wait beyond 30 seconds. Keep the fetch lock while waiting and reject concurrent authorization attempts.
 - [x] Check the credential source before cache reuse and after OAuth requests. Invalidate snapshots, plan labels and cooldowns when the session changes. Discard cached usage after HTTP 401 or 403.
 - [x] Hide a vendor’s readings on a failed poll or engine change. Limit menu-bar fallback to verified snapshots under two minutes old. Ignore terminal results from superseded configurations.
 

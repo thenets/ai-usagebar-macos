@@ -28,6 +28,12 @@ pub enum AppError {
     #[error("credentials error: {0}")]
     Credentials(String),
 
+    /// macOS requires an explicit user decision before reading Claude's login.
+    #[error(
+        "Claude needs Keychain access. Choose Authorize Claude, press r in the Claude tab, or use --keychain authorize."
+    )]
+    KeychainRequired,
+
     /// HTTP request failed at the transport layer (DNS, TLS, timeout, connect).
     /// Maps to claudebar's "HTTP 000" — show `Loading…`, don't write
     /// `.last_error`, retry next tick.

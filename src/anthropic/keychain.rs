@@ -8,6 +8,7 @@ use std::ffi::{c_char, c_void};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ptr::{null, null_mut};
 
+use super::creds::KeychainAccess;
 use crate::error::{AppError, Result};
 
 const SERVICE: &[u8] = b"Claude Code-credentials";
@@ -50,6 +51,9 @@ struct KeychainAttributeList {
 
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
+    fn SecKeychainGetUserInteractionAllowed(allowed: *mut u8) -> i32;
+    fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
+
     fn SecKeychainFindGenericPassword(
         keychain_or_array: *const c_void,
         service_len: u32,
@@ -85,6 +89,37 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(object: *const c_void);
+}
+
+// Security.framework's legacy Keychain UI switch is shared. Serialize the
+// entire operation, including metadata and writes, and restore it on unwind.
+// Never proceed with a background lookup if we couldn't disable the UI.
+fn with_interaction<T>(access: KeychainAccess, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK
+        .lock()
+        .map_err(|_| AppError::Other("Keychain lock failed".into()))?;
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: Restore the Boolean previously returned by the framework.
+            unsafe { SecKeychainSetUserInteractionAllowed(self.0) };
+        }
+    }
+    let mut previous = 0;
+    // SAFETY: previous is a live macOS Boolean output for this call.
+    let status = unsafe { SecKeychainGetUserInteractionAllowed(&mut previous) };
+    if status != 0 {
+        return Err(keychain_error("inspect interaction policy for", status));
+    }
+    let allowed = u8::from(access == KeychainAccess::Authorize);
+    // SAFETY: Boolean is an unsigned byte in the macOS Security headers.
+    let status = unsafe { SecKeychainSetUserInteractionAllowed(allowed) };
+    if status != 0 {
+        return Err(keychain_error("set interaction policy for", status));
+    }
+    let _restore = Restore(previous);
+    operation()
 }
 
 struct KeychainItem {
@@ -192,6 +227,10 @@ impl KeychainItem {
 }
 
 fn keychain_error(operation: &str, status: i32) -> AppError {
+    // Interaction not allowed/required, authentication failed, or canceled.
+    if matches!(status, -25308 | -25315 | -25293 | -128) {
+        return AppError::KeychainRequired;
+    }
     AppError::Credentials(format!(
         "Could not {operation} Claude credentials in the macOS Keychain (OSStatus {status})"
     ))
@@ -207,6 +246,10 @@ pub(super) fn account() -> Result<String> {
 /// Return a cache revision for the exact account used by credential reads.
 /// File-based Keychain dates have second precision, so this is only a change hint.
 pub(crate) fn revision() -> Result<String> {
+    with_interaction(KeychainAccess::Silent, read_revision)
+}
+
+fn read_revision() -> Result<String> {
     // Capture this before lookup. Two changes in the second we inspect could
     // otherwise produce the same revision for two different sessions.
     let started = jiff::Timestamp::now().as_second();
@@ -281,22 +324,62 @@ fn revision_before(
     Ok(format!("keychain-{:016x}", hash.finish()))
 }
 
-pub(super) fn read_raw(account: &str) -> Result<Option<String>> {
-    KeychainItem::find(account, true)?
+pub(super) fn read_raw(account: &str, access: KeychainAccess) -> Result<Option<String>> {
+    with_interaction(access, || KeychainItem::find(account, true))?
         .map(|item| item.raw().map(str::to_owned))
         .transpose()
 }
 
 /// Modify the same item from which the existing JSON was read.
 pub(super) fn update_raw(account: &str, update: impl FnOnce(&str) -> Result<String>) -> Result<()> {
-    let item = KeychainItem::find(account, true)?
-        .ok_or_else(|| keychain_error("update", ITEM_NOT_FOUND))?;
-    item.write(&update(item.raw()?)?)
+    with_interaction(KeychainAccess::Silent, || {
+        let item = KeychainItem::find(account, true)?
+            .ok_or_else(|| keychain_error("update", ITEM_NOT_FOUND))?;
+        item.write(&update(item.raw()?)?)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // These tests only query the UI flag in the test process. No items or
+    // Keychain databases are opened.
+    fn interaction_allowed() -> bool {
+        let mut allowed = 0;
+        // SAFETY: allowed is a live Boolean output.
+        assert_eq!(
+            unsafe { SecKeychainGetUserInteractionAllowed(&mut allowed) },
+            0
+        );
+        allowed != 0
+    }
+
+    #[test]
+    fn background_reads_stay_silent_after_a_cancelled_authorization() {
+        let original = interaction_allowed();
+        for _ in 0..25 {
+            let allowed = with_interaction(KeychainAccess::Silent, || Ok(interaction_allowed()));
+            assert!(!allowed.unwrap());
+        }
+        let result: Result<()> = with_interaction(KeychainAccess::Authorize, || {
+            assert!(interaction_allowed());
+            Err(keychain_error("read", -128))
+        });
+        assert!(matches!(result, Err(AppError::KeychainRequired)));
+        assert_eq!(interaction_allowed(), original);
+        assert!(!with_interaction(KeychainAccess::Silent, || Ok(interaction_allowed())).unwrap());
+        for status in [-25308, -25315, -25293, -128] {
+            assert!(matches!(
+                keychain_error("read", status),
+                AppError::KeychainRequired
+            ));
+        }
+        assert!(matches!(
+            keychain_error("read", ITEM_NOT_FOUND),
+            AppError::Credentials(_)
+        ));
+    }
 
     fn revision_token(account: &str, creation: &[u8], modification: &[u8]) -> Result<String> {
         revision_before(account, creation, modification, i64::MAX)

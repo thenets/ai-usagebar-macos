@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
 
+use ai_usagebar::anthropic::creds::KeychainAccess;
 use ai_usagebar::config::Config;
 use ai_usagebar::tui::app::{App, REFRESH_INTERVAL, TabState, refresh_one};
 use ai_usagebar::tui::view::draw;
@@ -99,9 +100,9 @@ where
                 let next = Config::load().map_err(io::Error::other)?;
                 if polls.switch_config(app, config, next)? {
                     polls.pending.remove(&vendor);
-                    polls.start(app, client, config, None);
+                    polls.start(app, client, config, None, KeychainAccess::Silent);
                 } else if polls.accept(app, vendor, state) {
-                    polls.start(app, client, config, Some(vendor));
+                    polls.start(app, client, config, Some(vendor), KeychainAccess::Silent);
                 }
             }
             // Periodic auto-refresh of all tabs.
@@ -190,7 +191,19 @@ impl Polls {
     ) -> io::Result<()> {
         let next = Config::load().map_err(io::Error::other)?;
         let changed = self.switch_config(app, config, next)?;
-        self.start(app, client, config, if changed { None } else { only });
+        // Only lowercase r on the selected Claude tab is an explicit request.
+        let keychain = if !changed && only == Some(VendorId::Anthropic) {
+            KeychainAccess::Authorize
+        } else {
+            KeychainAccess::Silent
+        };
+        self.start(
+            app,
+            client,
+            config,
+            if changed { None } else { only },
+            keychain,
+        );
         Ok(())
     }
 
@@ -221,7 +234,14 @@ impl Polls {
 
     // Only one request per vendor can hold or wait on the fetch lock. Let a
     // superseded request finish before trying again with the new credentials.
-    fn start(&mut self, app: &mut App, client: &Client, config: &Config, only: Option<VendorId>) {
+    fn start(
+        &mut self,
+        app: &mut App,
+        client: &Client,
+        config: &Config,
+        only: Option<VendorId>,
+        keychain: KeychainAccess,
+    ) {
         for (idx, &vendor) in app.vendors.iter().enumerate() {
             if only.is_some_and(|v| v != vendor) || self.pending.contains_key(&vendor) {
                 continue;
@@ -232,7 +252,7 @@ impl Polls {
             let cfg = config.clone();
             app.tabs[idx] = TabState::Loading;
             tokio::spawn(async move {
-                let state = refresh_one(&client, &cfg, vendor).await;
+                let state = refresh_one(&client, &cfg, vendor, keychain).await;
                 let _ = tx.send((vendor, state));
             });
         }

@@ -11,7 +11,7 @@ use crate::cache::{Cache, acquire_lock, status_message};
 use crate::error::{AppError, Result};
 use crate::usage::AnthropicSnapshot;
 
-use super::creds::{self, OauthCreds};
+use super::creds::{self, KeychainAccess, OauthCreds};
 use super::oauth;
 use super::types::UsageResponse;
 
@@ -51,6 +51,12 @@ pub struct FetchOutcome {
     pub cache_age: Option<Duration>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct FetchPolicy {
+    pub allow_token_refresh: bool,
+    pub keychain: KeychainAccess,
+}
+
 /// Read usage without modifying the CLI's credential store.
 pub async fn fetch_snapshot(
     client: &reqwest::Client,
@@ -59,7 +65,15 @@ pub async fn fetch_snapshot(
     endpoints: &Endpoints,
     cache_ttl: Duration,
 ) -> Result<FetchOutcome> {
-    fetch_snapshot_with_policy(client, creds_path, cache, endpoints, cache_ttl, false).await
+    fetch_snapshot_with_policy(
+        client,
+        creds_path,
+        cache,
+        endpoints,
+        cache_ttl,
+        FetchPolicy::default(),
+    )
+    .await
 }
 
 /// Only an explicit opt-in allows refresh against the shared CLI session.
@@ -69,10 +83,16 @@ pub async fn fetch_snapshot_with_policy(
     cache: &Cache,
     endpoints: &Endpoints,
     cache_ttl: Duration,
-    allow_token_refresh: bool,
+    policy: FetchPolicy,
 ) -> Result<FetchOutcome> {
     cache.ensure_dir()?;
-    let _lock = acquire_lock(&cache.lock_path(), LOCK_TIMEOUT)?;
+    // Never queue a second interactive request behind an unanswered dialog.
+    let timeout = if policy.keychain == KeychainAccess::Authorize {
+        Duration::ZERO
+    } else {
+        LOCK_TIMEOUT
+    };
+    let _lock = acquire_lock(&cache.lock_path(), timeout)?;
 
     let mut revision = cache.begin_session()?;
     let result = fetch_locked(
@@ -81,7 +101,7 @@ pub async fn fetch_snapshot_with_policy(
         cache,
         endpoints,
         cache_ttl,
-        allow_token_refresh,
+        policy,
         &mut revision,
     )
     .await;
@@ -95,7 +115,7 @@ async fn fetch_locked(
     cache: &Cache,
     endpoints: &Endpoints,
     cache_ttl: Duration,
-    allow_token_refresh: bool,
+    policy: FetchPolicy,
     revision: &mut Option<String>,
 ) -> Result<FetchOutcome> {
     if let Some(delay) = cache.rate_limit_remaining() {
@@ -113,7 +133,7 @@ async fn fetch_locked(
         return Ok(reuse_cache(bytes, plan_label, cache, cache.is_stale()));
     }
 
-    let (mut creds, store) = creds::read_with_store(creds_path)?;
+    let (mut creds, store) = creds::read_with_store(creds_path, policy.keychain)?;
     let plan_label = creds.claude_ai_oauth.plan_label();
     cache.write_plan_hint(&plan_label);
 
@@ -130,7 +150,7 @@ async fn fetch_locked(
         // access token: only the real usage request decides whether to fall
         // back to cache.
         cache.clear_last_error();
-    } else if stale_token && allow_token_refresh {
+    } else if stale_token && policy.allow_token_refresh {
         match tokio::time::timeout(
             REFRESH_TIMEOUT,
             oauth::refresh(
@@ -302,6 +322,34 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::{NamedTempFile, TempDir};
+
+    #[tokio::test]
+    async fn interactive_requests_dont_queue_behind_a_pending_prompt() {
+        let dir = TempDir::new().unwrap();
+        let cache = Cache::at(dir.path().to_owned());
+        let _pending = acquire_lock(&cache.lock_path(), Duration::ZERO).unwrap();
+        let creds = future_creds();
+        let client = reqwest::Client::new();
+        let endpoints = Endpoints {
+            usage: "invalid".into(),
+            token: "invalid".into(),
+        };
+        let result = fetch_snapshot_with_policy(
+            &client,
+            creds.path(),
+            &cache,
+            &endpoints,
+            Duration::ZERO,
+            FetchPolicy {
+                keychain: KeychainAccess::Authorize,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AppError::Other(message)) if message.contains("lock timeout after 0ns"))
+        );
+    }
 
     fn future_creds() -> NamedTempFile {
         let mut f = NamedTempFile::new().unwrap();

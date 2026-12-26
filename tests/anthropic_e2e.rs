@@ -338,7 +338,10 @@ async fn rate_limit_blocks_cold_cache_retries_on_usage_and_token_endpoints() {
             &cache,
             &endpoints,
             Duration::ZERO,
-            method == "POST",
+            anthropic::fetch::FetchPolicy {
+                allow_token_refresh: method == "POST",
+                ..Default::default()
+            },
         )
         .await
         .unwrap_err();

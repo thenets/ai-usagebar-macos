@@ -21,7 +21,7 @@ Swift file (`AIUsageBar.swift`); no Xcode project.
   `cargo install --locked --path ..` (lands in `~/.cargo/bin`) — see the
   [main README](../README.md).
 - Run `claude` once so its OAuth creds are in the login **Keychain**; the engine
-  reads them there automatically (no env vars).
+  reads them there after you grant access.
 
 ## Build & run
 
@@ -94,6 +94,18 @@ credential source. The app only shows stale data if the engine confirms the
 session and the cached usage is less than two minutes old. Replacing the
 engine clears both readings. Update the engine and the menu bar together
 for the full set of checks.
+
+## Claude Keychain access
+
+Startup, timers, **Refresh now**, and `--watch` all run silently. If macOS
+requires consent, select **Authorize Claude…**. The app waits for the system
+dialog without restarting the request every 30 seconds. Codex keeps polling.
+Denying or canceling lets you try again from the menu. The app does not edit
+the Keychain access list or save your password.
+
+The command line equivalent is `ai-usagebar --vendor anthropic --keychain authorize`.
+In the TUI, press lowercase `r` on the Claude tab. macOS can treat the TUI
+and menu bar engine as separate executables.
 
 ## Swift security regression checks
 

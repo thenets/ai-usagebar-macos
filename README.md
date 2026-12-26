@@ -33,7 +33,7 @@ external services.
 | **macOS 13+ (Ventura)** | `MenuBarExtra` + `Gauge` are macOS 13.0 APIs |
 | **Xcode Command Line Tools** (for `swiftc`) | `xcode-select --install` |
 | **Rust toolchain** (to build the engine) | [rustup.rs](https://rustup.rs) |
-| **Claude logged in once** | run `claude` once — its OAuth creds go to the login **Keychain**, which the engine reads automatically |
+| **Claude logged in once** | run `claude` once, then choose **Authorize Claude…** in the menu if prompted |
 
 ## Install (self-contained)
 
@@ -105,10 +105,12 @@ login and can conflict with refreshes by the CLI. See [the example](config.examp
 | **OpenCode Go** | API key `opencode auth login` stored (`~/.local/share/opencode`), or `OPENCODE_GO_API_KEY` | run `opencode auth login` once |
 | Z.AI / OpenRouter / DeepSeek | API key (env var or `~/.config/ai-usagebar/config.toml`) | set the key |
 
-> On recent Claude Code builds macOS stores the OAuth blob in the login
-> Keychain. The engine uses Security.framework to read the existing entry.
-> macOS may ask for permission when you first run a new build. Denying
-> access prevents a live fetch. No plaintext fallback file is created.
+> The app reads Claude’s login Keychain entry silently. If macOS needs
+> permission, open the menu and choose **Authorize Claude…**. Select **Always
+> Allow** to let macOS remember your choice for this engine and entry. If
+> [Claude Code resets the permission](https://github.com/anthropics/claude-code/issues/96385)
+> or you replace the engine, the menu action may return. Background refreshes
+> never open a password dialog. The app keeps no separate copy of the login.
 
 See the [security plan and verification checklist](SECURITY.md) for credential
 handling, rate limits, dependency checks and how to test without live accounts.

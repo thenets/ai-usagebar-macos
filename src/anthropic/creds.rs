@@ -16,6 +16,14 @@ use crate::error::{AppError, Result};
 #[cfg(target_os = "macos")]
 use super::keychain;
 
+/// Only an explicit, one-shot user action may display Keychain UI.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum KeychainAccess {
+    #[default]
+    Silent,
+    Authorize,
+}
+
 /// Disk shape (matches claudebar's jq paths).
 #[derive(Clone, Deserialize, Serialize)]
 pub struct CredentialsFile {
@@ -124,7 +132,7 @@ pub fn default_path() -> Result<PathBuf> {
 }
 
 pub fn read_from(path: &Path) -> Result<CredentialsFile> {
-    read_with_store(path).map(|(creds, _)| creds)
+    read_with_store(path, KeychainAccess::Silent).map(|(creds, _)| creds)
 }
 
 pub(super) enum CredentialStore<'a> {
@@ -136,7 +144,12 @@ pub(super) enum CredentialStore<'a> {
     },
 }
 
-pub(super) fn read_with_store(path: &Path) -> Result<(CredentialsFile, CredentialStore<'_>)> {
+pub(super) fn read_with_store(
+    path: &Path,
+    access: KeychainAccess,
+) -> Result<(CredentialsFile, CredentialStore<'_>)> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = access;
     match std::fs::read_to_string(path) {
         Ok(raw) => Ok((parse(&raw)?, CredentialStore::File(path))),
         #[cfg(target_os = "macos")]
@@ -145,7 +158,7 @@ pub(super) fn read_with_store(path: &Path) -> Result<(CredentialsFile, Credentia
                 && default_path().is_ok_and(|default| path == default) =>
         {
             let account = keychain::account()?;
-            if let Some(raw) = keychain::read_raw(&account)? {
+            if let Some(raw) = keychain::read_raw(&account, access)? {
                 return Ok((
                     parse(&raw)?,
                     CredentialStore::Keychain {
@@ -384,7 +397,7 @@ mod tests {
     #[test]
     fn write_back_preserves_latest_metadata() {
         let (_dir, path) = write_creds_closed(ORIGINAL);
-        let (creds, store) = read_with_store(&path).unwrap();
+        let (creds, store) = read_with_store(&path, KeychainAccess::Silent).unwrap();
         let latest = r#"{"claudeAiOauth":{
             "accessToken":"old","refreshToken":"old-rt","expiresAt":0,
             "subscriptionType":"max","newField":true
@@ -408,7 +421,7 @@ mod tests {
     #[test]
     fn write_back_rejects_switched_session_and_logout() {
         let (_dir, path) = write_creds_closed(ORIGINAL);
-        let (creds, store) = read_with_store(&path).unwrap();
+        let (creds, store) = read_with_store(&path, KeychainAccess::Silent).unwrap();
         let original = creds.claude_ai_oauth;
         let refreshed = refreshed_oauth(&original);
 

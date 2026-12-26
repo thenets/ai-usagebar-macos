@@ -174,7 +174,10 @@ async fn anthropic_json(cli: &Cli, config: &Config) -> Result<Value> {
         &cache,
         &endpoints,
         DEFAULT_TTL,
-        config.anthropic.allow_token_refresh,
+        anthropic::fetch::FetchPolicy {
+            allow_token_refresh: config.anthropic.allow_token_refresh,
+            keychain: cli.keychain,
+        },
     )
     .await?;
 
@@ -488,7 +491,10 @@ async fn anthropic_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
         &cache,
         &endpoints,
         DEFAULT_TTL,
-        config.anthropic.allow_token_refresh,
+        anthropic::fetch::FetchPolicy {
+            allow_token_refresh: config.anthropic.allow_token_refresh,
+            keychain: cli.keychain,
+        },
     )
     .await
     {
@@ -547,6 +553,9 @@ fn theme_from_cli(cli: &Cli) -> Theme {
 fn json_failure(error: &AppError, cli: &Cli) -> Value {
     let mut output = json!(fallback(error, cli));
     output["clear_snapshot"] = json!(true);
+    if matches!(error, AppError::KeychainRequired) {
+        output["keychain_required"] = json!(true);
+    }
     output
 }
 
@@ -690,7 +699,7 @@ fn fallback(err: &AppError, _cli: &Cli) -> WaybarOutput {
         AppError::Other(m) | AppError::Transport(m) => m.clone(),
         AppError::Json(_) => "Invalid JSON data".into(),
         AppError::Toml => "Invalid TOML configuration".into(),
-        AppError::RateLimited { .. } => err.to_string(),
+        AppError::RateLimited { .. } | AppError::KeychainRequired => err.to_string(),
         AppError::IoBare(e) => format!("I/O error: {e}"),
     };
     WaybarOutput::error(&tooltip)
@@ -723,6 +732,12 @@ mod tests {
         assert_eq!(error["clear_snapshot"], true);
         assert!(error["text"].is_string());
         assert!(error.get("snapshot").is_none());
+        assert!(error.get("keychain_required").is_none());
+        let blocked = json_failure(&AppError::KeychainRequired, &cli_default());
+        assert_eq!(blocked["keychain_required"], true);
+        assert_eq!(blocked["clear_snapshot"], true);
+        assert_eq!(blocked["text"], "⚠");
+        assert!(blocked.get("snapshot").is_none());
     }
 
     fn dummy_outcome() -> FetchOutcome {

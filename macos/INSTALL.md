@@ -10,7 +10,7 @@ configuration and how it works, see [README.md](README.md).
 | **macOS 13+ (Ventura)** | `MenuBarExtra` + `Gauge` are macOS 13.0 APIs |
 | **Command Line Tools** (for `swiftc`) | `xcode-select --install` |
 | **Rust toolchain** (to build the engine) | [rustup.rs](https://rustup.rs) |
-| **Claude logged in once** | run `claude` once — its OAuth creds go to the login **Keychain**, which the engine reads automatically |
+| **Claude logged in once** | run `claude` once, then choose **Authorize Claude…** in the menu if prompted |
 
 ## Step by step
 
@@ -49,7 +49,9 @@ cd macos
 ```
 
 It appears in the menu bar next to the clock (no Dock icon), showing weekly
-usage percentages. Click it for gauges and reset countdowns.
+usage percentages. Click it for gauges and reset countdowns. If you see
+**Authorize Claude…**, choose it to request Keychain access. You can leave
+the dialog open while you work. Canceling leaves the button available.
 
 ### 6. Start automatically at login
 

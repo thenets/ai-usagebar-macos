@@ -107,8 +107,13 @@ impl App {
 }
 
 /// Fetch and render one vendor — returns a `TabState`.
-pub async fn refresh_one(client: &Client, config: &Config, vendor: VendorId) -> TabState {
-    match build_outcome(client, config, vendor).await {
+pub async fn refresh_one(
+    client: &Client,
+    config: &Config,
+    vendor: VendorId,
+    keychain: crate::anthropic::creds::KeychainAccess,
+) -> TabState {
+    match build_outcome(client, config, vendor, keychain).await {
         Ok(outcome) => {
             // Resolve the cache age (a duration from "now" at fetch time) into an
             // absolute instant ONCE. Without this, sections_for would recompute
@@ -131,6 +136,7 @@ async fn build_outcome(
     client: &Client,
     config: &Config,
     vendor: VendorId,
+    keychain: crate::anthropic::creds::KeychainAccess,
 ) -> Result<VendorOutcome> {
     match vendor {
         VendorId::Anthropic => {
@@ -151,7 +157,10 @@ async fn build_outcome(
                 &cache,
                 &endpoints,
                 DEFAULT_TTL,
-                config.anthropic.allow_token_refresh,
+                crate::anthropic::fetch::FetchPolicy {
+                    allow_token_refresh: config.anthropic.allow_token_refresh,
+                    keychain,
+                },
             )
             .await?;
             Ok(crate::vendor::VendorOutcome {
