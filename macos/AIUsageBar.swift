@@ -326,10 +326,30 @@ func trustedExecutable(at path: String, userID: uid_t = geteuid()) -> String? {
     return nil
 }
 
-func resolveBinary(_ name: String, configuredPath: String = "") -> String? {
+// A release carries the engine next to the app's own executable. The folders
+// above the bundle are not checked: /Applications is writable by every admin,
+// and whoever can replace this file there can replace the app itself.
+func bundledExecutable(_ name: String, in bundle: URL) -> String? {
+    guard bundle.pathExtension == "app" else { return nil }
+    let folder = bundle.appendingPathComponent("Contents/MacOS").path
+    let path = folder + "/" + name
+    var folderInfo = stat()
+    var info = stat()
+    guard lstat(folder, &folderInfo) == 0, folderInfo.st_mode & S_IFMT == S_IFDIR,
+          folderInfo.st_mode & 0o022 == 0,
+          lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+          info.st_mode & 0o6022 == 0, info.st_uid == folderInfo.st_uid,
+          hasProtectedACL(at: folder), hasProtectedACL(at: path),
+          access(path, X_OK) == 0 else { return nil }
+    return path
+}
+
+func resolveBinary(_ name: String, configuredPath: String = "",
+                   bundle: URL = Bundle.main.bundleURL) -> String? {
     if !configuredPath.isEmpty {
         return trustedExecutable(at: configuredPath)
     }
+    if let executable = bundledExecutable(name, in: bundle) { return executable }
     let home = NSHomeDirectory()
     for path in ["\(home)/.cargo/bin/\(name)", "/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)"] {
         if let executable = trustedExecutable(at: path) { return executable }

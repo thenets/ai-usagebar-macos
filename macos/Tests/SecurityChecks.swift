@@ -86,8 +86,43 @@ struct SecurityChecks {
         assert(refreshInterval(30) == 30)
         assert(refreshInterval(100_000) == 3600)
 
+        try testBundledEngine(in: temp)
         testKeychainRequests()
         try testEngineReadings()
+    }
+
+    // The parent folder is group-writable here (0o770, set above), as
+    // /Applications is: a release must still find the engine it carries.
+    static func testBundledEngine(in parent: URL) throws {
+        let fm = FileManager.default
+        let app = parent.appendingPathComponent("Fixture.app", isDirectory: true)
+        let folder = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o755])
+        let engine = folder.appendingPathComponent("fixture-engine")
+        let found = { resolveBinary("fixture-engine", bundle: app) }
+        assert(found() == nil)
+        try Data("synthetic fixture".utf8).write(to: engine)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+        assert(found() == engine.path)
+        // An explicit path always wins, and a bad one never falls back.
+        assert(resolveBinary("fixture-engine", configuredPath: "/usr/bin/true", bundle: app) == "/usr/bin/true")
+        assert(resolveBinary("fixture-engine", configuredPath: "/usr/bin/missing", bundle: app) == nil)
+        // Only inside an app bundle, not beside a bare executable.
+        assert(bundledExecutable("fixture-engine", in: parent) == nil)
+
+        try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: engine.path)
+        assert(found() == nil)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: engine.path)
+        assert(found() == nil)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+        try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: folder.path)
+        assert(found() == nil)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        assert(found() == engine.path)
+        try fm.removeItem(at: engine)
+        try fm.createSymbolicLink(atPath: engine.path, withDestinationPath: "/usr/bin/true")
+        assert(found() == nil)
     }
 
     static func testKeychainRequests() {
