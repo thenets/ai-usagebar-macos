@@ -63,8 +63,12 @@ needs:
 - **Rust** from rustup, with both targets:
   `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
 
-`macos/check-release.sh` (run by the build and before every publish) asks
-Gatekeeper about the image and the app, and checks both architectures.
+`make release-check` runs the same checks as the build and publish steps.
+It asks Gatekeeper about the image and the app, inspects both architectures
+of all three executables with `lipo` and `vtool`, and starts the engine natively.
+On Apple silicon, forcing a helper to run with `arch -x86_64` can trigger the
+macOS 28 compatibility warning for the whole app. Use an Intel Mac for Intel
+runtime tests.
 
 ## The page
 

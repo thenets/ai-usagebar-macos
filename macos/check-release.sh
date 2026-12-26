@@ -40,5 +40,8 @@ for tool in ai-usagebar-menubar ai-usagebar ai-usagebar-tui; do
     done
     if strings -a -arch all "$file" | grep -F -m1 "$HOME/" >/dev/null; then fail "$tool names a folder of this Mac"; fi
 done
-"$APP/Contents/MacOS/ai-usagebar" --help >/dev/null || fail "the engine does not start"
+# Prefer native code even if the caller runs under Rosetta. Both slices were
+# verified above, so only an Intel Mac needs the x86_64 fallback.
+/usr/bin/arch -arm64 -x86_64 "$APP/Contents/MacOS/ai-usagebar" --help >/dev/null \
+    || fail "the engine does not start"
 echo "✓ ${DMG##*/}: $VERSION (build $BUILD), universal, notarized, built from ${COMMIT:0:12}"

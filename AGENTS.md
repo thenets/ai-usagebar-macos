@@ -81,6 +81,8 @@ cd macos && ./bundle.sh                # package "AI Usage Bar.app" (icon, Info.
   binary, full install, the `.app` bundle, and the login LaunchAgent.
 - `macos/release.sh` / `check-release.sh` — the notarized package for
   dist.thenets.org (`docs/release.md`, `dist.toml`).
+  Use `make release-check` to verify both architectures. On Apple silicon,
+  running bundled helpers under Rosetta can trigger a macOS 28 warning for the app.
 - `macos/screenshots/` — the download page's pictures, from made-up usage only.
 - `src/active.rs` — scroll-cycle active-vendor state file.
 - `src/anthropic/`, `src/openai/`, `src/openrouter/`, `src/zai/`,
