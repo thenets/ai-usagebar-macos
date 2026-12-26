@@ -1,0 +1,37 @@
+# What `dist publish` uploads to https://dist.thenets.org and how the app's
+# page describes it (the maintainer's `dist` tool; docs/release.md here).
+#
+#   make release-build    MACOS_NOTARY_PROFILE=<profile>   the package, into macos/dist
+#   make release-dry-run                                   check it, upload nothing
+#   make release-publish                                   to beta
+#
+# The build number is the commit count and the app's CFBundleVersion, so
+# publish from the commit the package was built from.
+
+id = "ai-usagebar"
+name = "AI Usage Bar"
+description = "Your Claude Code and Codex usage in the macOS menu bar."
+homepage = "https://github.com/thenets/ai-usagebar-macos"
+repository = "https://github.com/thenets/ai-usagebar-macos"
+license = "MIT"
+category = "Developer tools"
+tags = ["menu bar", "claude", "codex", "usage"]
+icon = "docs/icon.png"
+about = "docs/about.md"
+paths = ["macos/dist"]
+
+# The app has no updater yet, so there is no Sparkle feed to write.
+appcast = false
+
+[macos]
+minimum_system_version = "13.0"   # LSMinimumSystemVersion in macos/bundle.sh
+
+# Made by `make screenshots`: the app's own views over made-up usage.
+[platforms.macos]
+description = "A native menu bar app for macOS 13 and later, on Apple silicon and Intel. The usage engine is inside, so there is nothing else to install. Signed and notarized. It does not update itself yet: check this page for new versions."
+screenshots = ["docs/shots/usage.png", "docs/shots/usage-dark.png"]
+
+[[artifact]]                       # macos/dist/AIUsageBar-<v>.dmg
+match = "AIUsageBar-{version}.dmg"
+platform = "macos"
+arch = "universal"

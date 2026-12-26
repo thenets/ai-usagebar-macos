@@ -65,7 +65,7 @@ defaults write org.thenets.ai-usagebar-macos interval  -int  60
 | `showWeekly` / `showSonnet` / `showExtra` | on / on / off | which windows appear as gauges |
 | `colorLow` / `colorMid` / `colorHigh` / `colorCritical` | One Dark | gauge tint per severity (≥90 / ≥75 / ≥50 / else) |
 | `interval` | 30 | refresh seconds (5–3600) |
-| `binaryPath` | auto | empty = `~/.cargo/bin`, `/opt/homebrew/bin`, then `/usr/local/bin` |
+| `binaryPath` | auto | empty = the engine inside a downloaded app, then `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin` |
 
 Set `binaryPath` to an absolute path to a trusted `ai-usagebar` executable
 for a custom install location. The executable and directories in its path

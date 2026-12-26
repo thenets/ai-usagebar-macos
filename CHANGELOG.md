@@ -7,7 +7,11 @@ Release pages: <https://github.com/thenets/ai-usagebar-macos/releases>.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-26
+
 ### Added
+- **A signed, notarized download** at <https://dist.thenets.org/ai-usagebar/>:
+  a universal app (Apple silicon and Intel) with the usage engine inside.
 - **Weekly usage by product** for Claude: the dropdown's "This week by
   product" section splits the weekly window into Claude Code, Chats, Cowork,
   Claude Duet and Other, from the usage endpoint's `seven_day_breakdown`.
@@ -38,6 +42,9 @@ Release pages: <https://github.com/thenets/ai-usagebar-macos/releases>.
 - Removed all Linux-specific content (GNOME Shell extension, Waybar/Hyprland/
   Omarchy docs, Arch AUR packaging, Linux release CI).
 
+### Fixed
+- The Codex mark in the menu bar was blurred and distorted.
+
 ### Security
 - Made access to Claude Code and Codex credentials read-only by default.
   Each provider can opt in to token refresh with `allow_token_refresh`.
@@ -58,3 +65,4 @@ Release pages: <https://github.com/thenets/ai-usagebar-macos/releases>.
   [`claudebar`](https://github.com/mryll/claudebar) / `codexbar` by mryll.
 
 [Unreleased]: https://github.com/thenets/ai-usagebar-macos/commits/main
+[1.0.0]: https://dist.thenets.org/ai-usagebar/

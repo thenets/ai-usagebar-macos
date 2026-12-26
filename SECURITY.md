@@ -29,6 +29,7 @@ Signing out or uninstalling the app can leave old cache directories on disk. Whe
 ## 3. Secure the launcher and builds
 
 - [x] Require an absolute, trusted executable path. Validate ownership, permissions, ACLs and symlink targets. Pass the TUI executable as data to a fixed script.
+- [x] Sign, harden and notarize the downloadable app. Use the engine inside the bundle first, and only if the file and its folder are writable by their owner alone.
 - [x] Build and install with Cargo.lock, stage deployment in private directories, verify the app signature, and use a protected, stable path for the optional LaunchAgent.
 - [x] Pin CI actions and the Rust toolchain, use a read-only checkout without stored credentials, and run the launcher regression checks.
 - [x] Review the resolved packages against the [OSV advisory database](https://osv.dev/). The December 2026 scan matched all 343 locked dependency versions to the crates.io index and returned no OSV advisories. All 343 package archives matched the published checksums. The 329 unpacked source trees in the isolated build cache matched those archives across 18,431 files. This check cannot establish that a package is free of malicious code.

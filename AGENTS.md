@@ -52,7 +52,8 @@ cd macos && ./bundle.sh                # package "AI Usage Bar.app" (icon, Info.
   `widget::run::fallback`.
 - **The macOS app resolves the engine by the name `ai-usagebar`** (and
   `ai-usagebar-tui`). Do **not** rename the Rust crate/binaries — `resolveBinary`
-  in `AIUsageBar.swift` and every doc depend on those exact names.
+  in `AIUsageBar.swift` and every doc depend on those exact names. A release
+  carries both in `Contents/MacOS` and uses them first.
 - **Cache writes are atomic** (tempfile + persist), with per-vendor `flock`.
 - **No secrets in tracked files.** `.gitignore` covers `.env`,
   `*.credentials.json`, and `.claude/`. Never commit a real API key/token.
@@ -78,6 +79,9 @@ cd macos && ./bundle.sh                # package "AI Usage Bar.app" (icon, Info.
   Gauge, Settings, SMAppService Login Item). Shells out to the engine.
 - `macos/build.sh` / `bundle.sh` / `install.sh` / `install-agent.sh` — build the
   binary, full install, the `.app` bundle, and the login LaunchAgent.
+- `macos/release.sh` / `check-release.sh` — the notarized package for
+  dist.thenets.org (`docs/release.md`, `dist.toml`).
+- `macos/screenshots/` — the download page's pictures, from made-up usage only.
 - `src/active.rs` — scroll-cycle active-vendor state file.
 - `src/anthropic/`, `src/openai/`, `src/openrouter/`, `src/zai/`,
   `src/deepseek/`, `src/opencode/` — per-vendor types + fetch + render.

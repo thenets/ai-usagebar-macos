@@ -35,10 +35,16 @@ external services.
 | **Rust toolchain** (to build the engine) | [rustup.rs](https://rustup.rs) |
 | **Claude logged in once** | run `claude` once, then choose **Authorize Claude…** in the menu if prompted |
 
-## Install (self-contained)
+The command line tools and Rust are only needed to build it yourself.
 
-Everything is built from this repo — no `cargo install` from crates.io, no
-prebuilt downloads.
+## Install
+
+Download the signed app from **<https://dist.thenets.org/ai-usagebar/>**
+(Apple silicon and Intel). It includes the usage engine.
+
+## Build it yourself
+
+Everything is built from this repo — no `cargo install` from crates.io.
 
 ```bash
 git clone git@github.com:thenets/ai-usagebar-macos.git
@@ -85,7 +91,7 @@ defaults write org.thenets.ai-usagebar-macos vendor -string anthropic
 | `showWeekly` / `showSonnet` / `showExtra` | on / on / off | which windows appear as gauges in the dropdown |
 | `colorLow` / `colorMid` / `colorHigh` / `colorCritical` | One Dark hexes | gauge tint per severity (≥90 / ≥75 / ≥50 / else) |
 | `interval` | 30 | refresh seconds |
-| `binaryPath` | auto | absolute path, or leave empty for trusted Cargo and Homebrew locations |
+| `binaryPath` | auto | absolute path, or leave empty for the engine inside the app, then trusted Cargo and Homebrew locations |
 
 ## Authentication
 
