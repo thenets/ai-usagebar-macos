@@ -7,14 +7,15 @@
 //!   R   refresh all tabs
 //!   q / Esc / Ctrl-C   quit
 
+use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
 
 use ai_usagebar::config::Config;
 use ai_usagebar::tui::app::{App, REFRESH_INTERVAL, TabState, refresh_one};
 use ai_usagebar::tui::view::draw;
-use ai_usagebar::vendor::{HTTP_CLIENT_TIMEOUT, VendorId};
-use chrono::Utc;
+use ai_usagebar::vendor::VendorId;
+use jiff::Timestamp;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
@@ -36,7 +37,7 @@ async fn main() {
 }
 
 async fn run() -> io::Result<()> {
-    let mut config = Config::load().unwrap_or_default();
+    let mut config = Config::load().map_err(io::Error::other)?;
     let vendors = config.enabled_vendors();
     if vendors.is_empty() {
         eprintln!(
@@ -46,10 +47,7 @@ async fn run() -> io::Result<()> {
         return Ok(());
     }
 
-    let client = Client::builder()
-        .timeout(HTTP_CLIENT_TIMEOUT)
-        .build()
-        .map_err(io::Error::other)?;
+    let client = ai_usagebar::http::client().map_err(io::Error::other)?;
 
     let mut app = App::new_with_primary(vendors, config.ui.primary);
 
@@ -81,8 +79,12 @@ where
     io::Error: From<B::Error>,
 {
     // Kick off initial fetches for every vendor in parallel.
-    let (tx, mut rx) = mpsc::unbounded_channel::<(usize, TabState)>();
-    spawn_all(app, client, config, &tx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut polls = Polls {
+        tx,
+        pending: HashMap::new(),
+    };
+    polls.refresh(app, client, config, None)?;
 
     let mut tick = tokio::time::interval(REFRESH_INTERVAL);
     tick.tick().await; // consume the immediate tick.
@@ -93,15 +95,18 @@ where
         tokio::select! {
             biased;
             // Snapshot results from background tasks.
-            Some((idx, state)) = rx.recv() => {
-                if let Some(slot) = app.tabs.get_mut(idx) {
-                    *slot = state;
-                    app.last_refresh = Utc::now();
+            Some((vendor, state)) = rx.recv() => {
+                let next = Config::load().map_err(io::Error::other)?;
+                if polls.switch_config(app, config, next)? {
+                    polls.pending.remove(&vendor);
+                    polls.start(app, client, config, None);
+                } else if polls.accept(app, vendor, state) {
+                    polls.start(app, client, config, Some(vendor));
                 }
             }
             // Periodic auto-refresh of all tabs.
             _ = tick.tick() => {
-                spawn_all(app, client, config, &tx);
+                polls.refresh(app, client, config, None)?;
             }
             // Keyboard events. Poll with a small budget so the select wakes
             // up promptly when nothing else is going on.
@@ -128,19 +133,15 @@ where
                             SAction::Close => app.settings = None,
                             SAction::SavedAndClose => {
                                 app.settings = None;
-                                // Re-load config so the new primary takes effect
-                                // on the next render, and queue an immediate refresh
-                                // of all vendors so newly-set API keys are picked up.
-                                *config = ai_usagebar::config::Config::load().unwrap_or_default();
+                                polls.refresh(app, client, config, None)?;
                                 app.select_primary(config.ui.primary);
-                                spawn_all(app, client, config, &tx);
                             }
                         }
                         continue;
                     }
                     // Normal key handling (settings closed).
                     if matches!(k.code, KeyCode::Char('s')) {
-                        let cfg = ai_usagebar::config::Config::load().unwrap_or_default();
+                        let cfg = ai_usagebar::config::Config::load().map_err(io::Error::other)?;
                         app.settings = Some(
                             ai_usagebar::tui::settings::SettingsState::from_config(&cfg),
                         );
@@ -153,11 +154,10 @@ where
                     if matches!(k.code, KeyCode::Char('r'))
                         && let Some(v) = app.active_vendor()
                     {
-                        let idx = app.active;
-                        spawn_one(app, idx, v, client, config, &tx);
+                        polls.refresh(app, client, config, Some(v))?;
                     }
                     if matches!(k.code, KeyCode::Char('R')) {
-                        spawn_all(app, client, config, &tx);
+                        polls.refresh(app, client, config, None)?;
                     }
                 }
             }
@@ -169,33 +169,87 @@ where
     }
 }
 
-fn spawn_all(
-    app: &mut App,
-    client: &Client,
-    config: &Config,
-    tx: &mpsc::UnboundedSender<(usize, TabState)>,
-) {
-    for (i, v) in app.vendors.clone().into_iter().enumerate() {
-        spawn_one(app, i, v, client, config, tx);
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum Pending {
+    Current,
+    Superseded,
 }
 
-fn spawn_one(
-    app: &mut App,
-    idx: usize,
-    vendor: VendorId,
-    client: &Client,
-    config: &Config,
-    tx: &mpsc::UnboundedSender<(usize, TabState)>,
-) {
-    let tx = tx.clone();
-    let client = client.clone();
-    let cfg = config.clone();
-    app.tabs[idx] = TabState::Loading;
-    tokio::spawn(async move {
-        let state = refresh_one(&client, &cfg, vendor).await;
-        let _ = tx.send((idx, state));
-    });
+struct Polls {
+    tx: mpsc::UnboundedSender<(VendorId, TabState)>,
+    pending: HashMap<VendorId, Pending>,
+}
+
+impl Polls {
+    fn refresh(
+        &mut self,
+        app: &mut App,
+        client: &Client,
+        config: &mut Config,
+        only: Option<VendorId>,
+    ) -> io::Result<()> {
+        let next = Config::load().map_err(io::Error::other)?;
+        let changed = self.switch_config(app, config, next)?;
+        self.start(app, client, config, if changed { None } else { only });
+        Ok(())
+    }
+
+    fn switch_config(
+        &mut self,
+        app: &mut App,
+        config: &mut Config,
+        next: Config,
+    ) -> io::Result<bool> {
+        if *config == next {
+            return Ok(false);
+        }
+        let vendors = next.enabled_vendors();
+        if vendors.is_empty() {
+            return Err(io::Error::other("No vendors enabled"));
+        }
+        let selected = app.active_vendor();
+        app.vendors = vendors;
+        app.tabs = vec![TabState::Loading; app.vendors.len()];
+        app.active = 0;
+        app.select_primary(selected);
+        self.pending
+            .values_mut()
+            .for_each(|entry| *entry = Pending::Superseded);
+        *config = next;
+        Ok(true)
+    }
+
+    // Only one request per vendor can hold or wait on the fetch lock. Let a
+    // superseded request finish before trying again with the new credentials.
+    fn start(&mut self, app: &mut App, client: &Client, config: &Config, only: Option<VendorId>) {
+        for (idx, &vendor) in app.vendors.iter().enumerate() {
+            if only.is_some_and(|v| v != vendor) || self.pending.contains_key(&vendor) {
+                continue;
+            }
+            self.pending.insert(vendor, Pending::Current);
+            let tx = self.tx.clone();
+            let client = client.clone();
+            let cfg = config.clone();
+            app.tabs[idx] = TabState::Loading;
+            tokio::spawn(async move {
+                let state = refresh_one(&client, &cfg, vendor).await;
+                let _ = tx.send((vendor, state));
+            });
+        }
+    }
+
+    /// Return true if a new request is needed for this vendor.
+    fn accept(&mut self, app: &mut App, vendor: VendorId, state: TabState) -> bool {
+        let pending = self.pending.remove(&vendor);
+        let Some(idx) = app.vendors.iter().position(|v| *v == vendor) else {
+            return false;
+        };
+        if pending == Some(Pending::Current) {
+            app.tabs[idx] = state;
+            app.last_refresh = Timestamp::now();
+        }
+        pending == Some(Pending::Superseded)
+    }
 }
 
 fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
@@ -217,5 +271,44 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ai_usagebar::theme::Theme;
+
+    #[test]
+    fn reloading_config_rejects_old_results_and_removed_vendors() {
+        let mut config = Config::default();
+        let mut app = App::with_theme(config.enabled_vendors(), Theme::default());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut polls = Polls {
+            tx,
+            pending: HashMap::from([
+                (VendorId::Openai, Pending::Current),
+                (VendorId::Anthropic, Pending::Current),
+            ]),
+        };
+        let mut next = config.clone();
+        next.anthropic.enabled = false;
+        next.openai.codex_auth_path = Some("fixture.json".into());
+        assert!(polls.switch_config(&mut app, &mut config, next).unwrap());
+        assert!(!app.vendors.contains(&VendorId::Anthropic));
+        assert!(!polls.accept(
+            &mut app,
+            VendorId::Anthropic,
+            TabState::Error("removed".into())
+        ));
+        assert!(polls.accept(&mut app, VendorId::Openai, TabState::Error("old".into())));
+        assert!(app.tabs.iter().all(|tab| matches!(tab, TabState::Loading)));
+        polls.pending.insert(VendorId::Openai, Pending::Current);
+        assert!(!polls.accept(&mut app, VendorId::Openai, TabState::Error("new".into())));
+        assert!(
+            app.tabs
+                .iter()
+                .any(|tab| matches!(tab,TabState::Error(msg) if msg=="new"))
+        );
     }
 }

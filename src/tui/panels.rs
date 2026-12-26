@@ -9,7 +9,7 @@
 //! width, so on a wide monitor you get long, readable bars instead of the
 //! 20-char Pango ones the Waybar tooltip is stuck with.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -52,7 +52,7 @@ pub enum Section {
 }
 
 /// Build the section list for the currently-active vendor's snapshot.
-pub fn sections_for(tab: &TabState, now: DateTime<Utc>, pace_tolerance: u32) -> Vec<Section> {
+pub fn sections_for(tab: &TabState, now: Timestamp, pace_tolerance: u32) -> Vec<Section> {
     match tab {
         TabState::Loading => vec![
             Section::Spacer,
@@ -111,7 +111,7 @@ pub fn sections_for(tab: &TabState, now: DateTime<Utc>, pace_tolerance: u32) -> 
 
 fn anthropic_sections(
     s: &crate::usage::AnthropicSnapshot,
-    now: DateTime<Utc>,
+    now: Timestamp,
     tol: u32,
 ) -> Vec<Section> {
     let mut v = vec![Section::Title {
@@ -141,13 +141,17 @@ fn anthropic_sections(
     v
 }
 
-fn openai_sections(s: &crate::usage::OpenAiSnapshot, now: DateTime<Utc>, tol: u32) -> Vec<Section> {
+fn openai_sections(s: &crate::usage::OpenAiSnapshot, now: Timestamp, tol: u32) -> Vec<Section> {
     let mut v = vec![Section::Title {
         left: s.plan.clone(),
         right: None,
     }];
-    push_window(&mut v, "Codex 5h", &s.session, now, tol, true);
-    push_window(&mut v, "Codex weekly", &s.weekly, now, tol, true);
+    if let Some(w) = &s.session {
+        push_window(&mut v, "Codex 5h", w, now, tol, true);
+    }
+    if let Some(w) = &s.weekly {
+        push_window(&mut v, "Codex weekly", w, now, tol, true);
+    }
     if let Some(cr) = &s.code_review {
         push_window(&mut v, "Code review", cr, now, tol, false);
     }
@@ -173,7 +177,7 @@ fn openai_sections(s: &crate::usage::OpenAiSnapshot, now: DateTime<Utc>, tol: u3
     v
 }
 
-fn zai_sections(s: &crate::usage::ZaiSnapshot, now: DateTime<Utc>) -> Vec<Section> {
+fn zai_sections(s: &crate::usage::ZaiSnapshot, now: Timestamp) -> Vec<Section> {
     let mut v = vec![Section::Title {
         left: s.plan.clone(),
         right: None,
@@ -197,7 +201,7 @@ fn zai_sections(s: &crate::usage::ZaiSnapshot, now: DateTime<Utc>) -> Vec<Sectio
     v
 }
 
-fn opencode_sections(s: &crate::usage::OpencodeSnapshot, now: DateTime<Utc>) -> Vec<Section> {
+fn opencode_sections(s: &crate::usage::OpencodeSnapshot, now: Timestamp) -> Vec<Section> {
     let mut v = vec![Section::Title {
         left: s.plan.clone(),
         right: None,
@@ -306,7 +310,7 @@ fn push_window(
     sections: &mut Vec<Section>,
     label: &str,
     w: &crate::usage::UsageWindow,
-    now: DateTime<Utc>,
+    now: Timestamp,
     tol: u32,
     show_pacing: bool,
 ) {
@@ -456,7 +460,7 @@ fn render_section(f: &mut Frame, area: Rect, theme: &Theme, bubble: &BubbleTheme
 fn render_loading(f: &mut Frame, area: Rect, bubble: &BubbleTheme) {
     let frames = SpinnerFrames::DOTS;
     let frame_count = frames.frames().len().max(1);
-    let frame = chrono::Utc::now().timestamp_millis().unsigned_abs() as usize / 120;
+    let frame = Timestamp::now().as_millisecond().unsigned_abs() as usize / 120;
     let mut spinner = Spinner::new()
         .frames(frames)
         .label("Fetching usage data")
@@ -547,10 +551,9 @@ mod tests {
         AnthropicSnapshot, Cents, ExtraUsage, ModelQuota, OpenAiCredits, OpenAiSnapshot,
         OpenAiSource, OpenRouterSnapshot, UsageWindow, ZaiSnapshot,
     };
-    use chrono::TimeZone;
 
-    fn now() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 5, 23, 12, 0, 0).unwrap()
+    fn now() -> Timestamp {
+        "2026-05-23T12:00:00Z".parse::<Timestamp>().unwrap()
     }
 
     fn ready(snapshot: VendorSnapshot) -> TabState {
@@ -558,7 +561,7 @@ mod tests {
             snapshot,
             stale: false,
             last_error: None,
-            fetched_at: Some(now() - chrono::Duration::seconds(15)),
+            fetched_at: Some(now() - jiff::SignedDuration::from_secs(15)),
         }))
     }
 
@@ -568,32 +571,33 @@ mod tests {
             plan: "Max 20x".into(),
             session: UsageWindow {
                 utilization_pct: 60,
-                resets_at: Some(now() + chrono::Duration::hours(1)),
-                window_duration: chrono::Duration::hours(5),
+                resets_at: Some(now() + jiff::SignedDuration::from_hours(1)),
+                window_duration: jiff::SignedDuration::from_hours(5),
             },
             weekly: UsageWindow {
                 utilization_pct: 30,
-                resets_at: Some(now() + chrono::Duration::days(3)),
-                window_duration: chrono::Duration::days(7),
+                resets_at: Some(now() + jiff::SignedDuration::from_hours(24 * 3)),
+                window_duration: jiff::SignedDuration::from_hours(24 * 7),
             },
             sonnet: Some(UsageWindow {
                 utilization_pct: 5,
-                resets_at: Some(now() + chrono::Duration::hours(2)),
-                window_duration: chrono::Duration::days(7),
+                resets_at: Some(now() + jiff::SignedDuration::from_hours(2)),
+                window_duration: jiff::SignedDuration::from_hours(24 * 7),
             }),
             fable: Some(UsageWindow {
                 utilization_pct: 52,
-                resets_at: Some(now() + chrono::Duration::days(3)),
-                window_duration: chrono::Duration::days(7),
+                resets_at: Some(now() + jiff::SignedDuration::from_hours(24 * 3)),
+                window_duration: jiff::SignedDuration::from_hours(24 * 7),
             }),
             model_quotas: vec![ModelQuota {
                 name: "Fable".into(),
                 window: UsageWindow {
                     utilization_pct: 52,
-                    resets_at: Some(now() + chrono::Duration::days(3)),
-                    window_duration: chrono::Duration::days(7),
+                    resets_at: Some(now() + jiff::SignedDuration::from_hours(24 * 3)),
+                    window_duration: jiff::SignedDuration::from_hours(24 * 7),
                 },
             }],
+            weekly_breakdown: Vec::new(),
             extra: Some(ExtraUsage {
                 limit: Cents(5000),
                 spent: Cents(250),
@@ -624,16 +628,17 @@ mod tests {
             session: UsageWindow {
                 utilization_pct: 10,
                 resets_at: None,
-                window_duration: chrono::Duration::hours(5),
+                window_duration: jiff::SignedDuration::from_hours(5),
             },
             weekly: UsageWindow {
                 utilization_pct: 5,
                 resets_at: None,
-                window_duration: chrono::Duration::days(7),
+                window_duration: jiff::SignedDuration::from_hours(24 * 7),
             },
             sonnet: None,
             fable: None,
             model_quotas: Vec::new(),
+            weekly_breakdown: Vec::new(),
             extra: None,
         };
         let sections = sections_for(&ready(VendorSnapshot::Anthropic(snap)), now(), 5);
@@ -712,16 +717,16 @@ mod tests {
     fn openai_with_credits_renders_block() {
         let snap = OpenAiSnapshot {
             plan: "ChatGPT Plus".into(),
-            session: UsageWindow {
+            session: Some(UsageWindow {
                 utilization_pct: 1,
                 resets_at: None,
-                window_duration: chrono::Duration::hours(5),
-            },
-            weekly: UsageWindow {
+                window_duration: jiff::SignedDuration::from_hours(5),
+            }),
+            weekly: Some(UsageWindow {
                 utilization_pct: 0,
                 resets_at: None,
-                window_duration: chrono::Duration::days(7),
-            },
+                window_duration: jiff::SignedDuration::from_hours(24 * 7),
+            }),
             code_review: None,
             credits: Some(OpenAiCredits {
                 balance: "$5.00".into(),

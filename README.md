@@ -1,17 +1,8 @@
 # ai-usagebar-macos
 
-A native **macOS menu bar app** that shows your **Claude Code** (and other AI
-plan) usage next to the clock — the 5-hour session window, the weekly window,
-and more — rendered with genuine native UI (SwiftUI `MenuBarExtra` + `Gauge`).
-
-The menu bar shows the 5-hour percentage and time-to-reset at a glance:
-
-```
-⏲ 42% · 3h 51m
-```
-
-Click it for a native dropdown with per-window gauges (Session, Weekly, and
-optionally Sonnet and extra-usage $).
+A native **macOS menu bar app** that shows weekly usage for **Claude Code**
+and **Codex** next to the clock. Click the menu bar icon to see weekly gauges,
+reset countdowns, and available model-specific and extra usage details.
 
 This project is **self-contained**: it bundles a small cross-platform Rust
 **usage engine** (`ai-usagebar`) that talks to each vendor's API, plus the
@@ -29,8 +20,7 @@ external services.
 
 ## What you see
 
-- **Menu bar label** — the 5-hour usage percentage and time left until it
-  resets, e.g. `42% · 3h 51m`.
+- **Menu bar label** — weekly usage percentages by vendor.
 - **Dropdown** — native `Gauge` bars for each window, tinted by severity
   (green → yellow → orange → red at 50/75/90%), with reset countdowns. Plus
   **Refresh now**, **Open TUI**, **Open at Login**, and **Quit**.
@@ -55,7 +45,7 @@ git clone git@github.com:thenets/ai-usagebar-macos.git
 cd ai-usagebar-macos
 
 # 1. Build the usage engine (Rust) and install the two binaries to ~/.cargo/bin.
-cargo install --path .          # installs ai-usagebar + ai-usagebar-tui
+cargo install --locked --path .          # installs ai-usagebar + ai-usagebar-tui
 
 # 2. Log in to Claude once so creds land in the login Keychain.
 claude
@@ -92,16 +82,21 @@ defaults write org.thenets.ai-usagebar-macos vendor -string anthropic
 
 | Key | Default | Notes |
 |---|---|---|
-| `showSession` / `showWeekly` / `showSonnet` / `showExtra` | on / on / on / off | which windows appear as gauges in the dropdown |
+| `showWeekly` / `showSonnet` / `showExtra` | on / on / off | which windows appear as gauges in the dropdown |
 | `colorLow` / `colorMid` / `colorHigh` / `colorCritical` | One Dark hexes | gauge tint per severity (≥90 / ≥75 / ≥50 / else) |
 | `interval` | 30 | refresh seconds |
-| `vendor` | anthropic | only Anthropic has the 5h + weekly windows |
-| `binaryPath` | auto | empty = `~/.cargo/bin`, Homebrew, then `PATH` |
+| `binaryPath` | auto | absolute path, or leave empty for trusted Cargo and Homebrew locations |
 
 ## Authentication
 
-The engine reads credentials the official CLIs already wrote — no env vars for
-the OAuth vendors.
+The engine reads Claude Code and Codex credentials **without modifying them by
+default**. If a login expires, open the corresponding CLI and sign in again,
+then select **Refresh now**. Usage polling continues even with token refresh off.
+
+To let the engine rotate tokens for a provider, set `allow_token_refresh = true`
+in that provider’s `[anthropic]` or `[openai]` section of
+`~/.config/ai-usagebar/config.toml`. This lets the engine update the shared
+login and can conflict with refreshes by the CLI. See [the example](config.example.toml).
 
 | Vendor | Method | Action |
 |---|---|---|
@@ -111,14 +106,18 @@ the OAuth vendors.
 | Z.AI / OpenRouter / DeepSeek | API key (env var or `~/.config/ai-usagebar/config.toml`) | set the key |
 
 > On recent Claude Code builds macOS stores the OAuth blob in the login
-> Keychain rather than a file; the engine reads (and writes refreshed tokens
-> back to) it via the built-in `security` tool automatically.
+> Keychain. The engine uses Security.framework to read the existing entry.
+> macOS may ask for permission when you first run a new build. Denying
+> access prevents a live fetch. No plaintext fallback file is created.
+
+See the [security plan and verification checklist](SECURITY.md) for credential
+handling, rate limits, dependency checks and how to test without live accounts.
 
 ## How it works
 
-The Swift app runs `ai-usagebar --vendor <v> --format '{plan};;{session_pct};;…'`
+The Swift app runs `ai-usagebar --vendor <v> --json`
 off the main thread, parses the JSON it returns, and renders each usage window
-as a native SwiftUI `Gauge`. The engine handles OAuth refresh, the Keychain, and
+as a native SwiftUI `Gauge`. The engine handles OAuth access, the Keychain, and
 the (undocumented) vendor endpoints. See [macos/README.md](macos/README.md) for
 the rendering details and [CLAUDE.md](CLAUDE.md) for repo layout and invariants.
 

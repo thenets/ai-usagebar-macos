@@ -1,17 +1,28 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Build the ai-usagebar menu bar app (single-file, no Xcode project).
 set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+unset CDPATH
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-command -v swiftc >/dev/null || {
+/usr/bin/xcode-select -p >/dev/null 2>&1 || {
     echo "swiftc não encontrado. Instale as Command Line Tools:" >&2
     echo "  xcode-select --install" >&2
     exit 1
 }
 
+STAGE=$(mktemp -d "$DIR/.build.XXXXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+trap 'exit 1' HUP INT TERM
+
 echo "› Building (swiftc -O)…"
 # -parse-as-library: single-file SwiftUI @main app (no top-level script code).
-swiftc -O -parse-as-library "$DIR/AIUsageBar.swift" -o "$DIR/ai-usagebar-menubar"
+/usr/bin/swiftc -O -parse-as-library "$DIR/AIUsageBar.swift" -o "$STAGE/ai-usagebar-menubar"
+if [[ -d "$DIR/ai-usagebar-menubar" && ! -L "$DIR/ai-usagebar-menubar" ]]; then
+    echo "Expected a file at $DIR/ai-usagebar-menubar" >&2
+    exit 1
+fi
+mv -fh "$STAGE/ai-usagebar-menubar" "$DIR/ai-usagebar-menubar"
 echo "✓ Built: $DIR/ai-usagebar-menubar"
 echo
 echo "Rodar agora:        $DIR/ai-usagebar-menubar &"

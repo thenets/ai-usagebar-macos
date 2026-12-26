@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::format::{placeholders, substitute, updated_at_hm};
 use crate::pacing::PaceSeverity;
@@ -70,7 +70,7 @@ pub fn render(
     snap: &DeepseekSnapshot,
     theme: &Theme,
     opts: &RenderOpts,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> WaybarOutput {
     let class = Class::from(severity(snap));
     let format = opts
@@ -108,7 +108,7 @@ fn render_tooltip(
     outcome: &VendorOutcome,
     snap: &DeepseekSnapshot,
     theme: &Theme,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> String {
     let blue = &theme.blue;
     let dim = &theme.dim;
@@ -226,7 +226,7 @@ mod tests {
         let snap = sample_snap();
         let outcome = sample_outcome(snap.clone());
         let theme = Theme::default();
-        let out = render(&outcome, &snap, &theme, &opts(), Utc::now());
+        let out = render(&outcome, &snap, &theme, &opts(), Timestamp::now());
         assert!(out.text.contains("$5.50"));
     }
 
@@ -235,7 +235,7 @@ mod tests {
         let snap = sample_snap();
         let outcome = sample_outcome(snap.clone());
         let theme = Theme::default();
-        let out = render(&outcome, &snap, &theme, &opts(), Utc::now());
+        let out = render(&outcome, &snap, &theme, &opts(), Timestamp::now());
         assert!(out.tooltip.contains("Balance"));
         assert!(out.tooltip.contains("$5.50"));
         assert!(out.tooltip.contains("API available"));
@@ -254,7 +254,7 @@ mod tests {
         let mut outcome = sample_outcome(snap.clone());
         outcome.stale = true;
         let theme = Theme::default();
-        let out = render(&outcome, &snap, &theme, &opts(), Utc::now());
+        let out = render(&outcome, &snap, &theme, &opts(), Timestamp::now());
         assert!(out.text.contains("⏸"));
     }
 

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::countdown;
 use crate::format::{placeholders, substitute, updated_at_hm};
@@ -22,13 +22,13 @@ fn pct(w: &Option<UsageWindow>) -> i32 {
     w.as_ref().map(|w| w.utilization_pct).unwrap_or(0)
 }
 
-fn reset(w: &Option<UsageWindow>, now: DateTime<Utc>) -> String {
+fn reset(w: &Option<UsageWindow>, now: Timestamp) -> String {
     countdown::format(w.as_ref().and_then(|w| w.resets_at), now)
 }
 
 pub fn build_placeholders(
     snap: &OpencodeSnapshot,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> HashMap<&'static str, String> {
     placeholders(vec![
         ("icon", "󰚩".to_string()),
@@ -63,7 +63,7 @@ pub fn render(
     snap: &OpencodeSnapshot,
     theme: &Theme,
     opts: &RenderOpts,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> WaybarOutput {
     let class = Class::from(severity(snap));
     let format = opts
@@ -100,7 +100,7 @@ fn render_tooltip(
     outcome: &VendorOutcome,
     snap: &OpencodeSnapshot,
     theme: &Theme,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> String {
     let blue = &theme.blue;
     let dim = &theme.dim;
@@ -166,7 +166,7 @@ fn push_window(
     label: &str,
     w: &UsageWindow,
     theme: &Theme,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     let color = severity_color(severity_for(w.utilization_pct), theme);
     let bar = pango::progress_bar(w.utilization_pct, color, theme, None);
@@ -198,12 +198,14 @@ impl From<FetchOutcome> for VendorOutcome {
 
 #[cfg(test)]
 mod tests {
+    use jiff::SignedDuration;
+
     use super::*;
 
-    fn window(pct: i32, dur: chrono::Duration) -> Option<UsageWindow> {
+    fn window(pct: i32, dur: SignedDuration) -> Option<UsageWindow> {
         Some(UsageWindow {
             utilization_pct: pct,
-            resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+            resets_at: Some(Timestamp::now() + SignedDuration::from_hours(2)),
             window_duration: dur,
         })
     }
@@ -211,9 +213,9 @@ mod tests {
     fn sample_snap() -> OpencodeSnapshot {
         OpencodeSnapshot {
             plan: "OpenCode Go".into(),
-            session: window(42, chrono::Duration::hours(5)),
-            weekly: window(15, chrono::Duration::days(7)),
-            monthly: window(8, chrono::Duration::days(30)),
+            session: window(42, SignedDuration::from_hours(5)),
+            weekly: window(15, SignedDuration::from_hours(7 * 24)),
+            monthly: window(8, SignedDuration::from_hours(30 * 24)),
         }
     }
 
@@ -245,7 +247,7 @@ mod tests {
             &snap,
             &Theme::default(),
             &opts(),
-            Utc::now(),
+            Timestamp::now(),
         );
         assert!(out.text.contains("42%"));
     }
@@ -258,7 +260,7 @@ mod tests {
             &snap,
             &Theme::default(),
             &opts(),
-            Utc::now(),
+            Timestamp::now(),
         );
         assert!(out.tooltip.contains("OpenCode Go"));
         assert!(out.tooltip.contains("Session"));
@@ -279,7 +281,7 @@ mod tests {
             &snap,
             &Theme::default(),
             &opts(),
-            Utc::now(),
+            Timestamp::now(),
         );
         assert!(out.tooltip.contains("no usage windows reported"));
     }
@@ -303,7 +305,7 @@ mod tests {
             &snap,
             &Theme::default(),
             &o,
-            Utc::now(),
+            Timestamp::now(),
         );
         assert_eq!(out.tooltip, "S:42 W:15 M:8");
     }

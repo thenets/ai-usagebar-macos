@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::countdown;
 use crate::format::{placeholders, substitute, updated_at_hm};
@@ -18,7 +18,7 @@ use super::fetch::FetchOutcome;
 
 pub const DEFAULT_FORMAT: &str = "{zai_session_pct}% · {zai_session_reset}";
 
-pub fn build_placeholders(snap: &ZaiSnapshot, now: DateTime<Utc>) -> HashMap<&'static str, String> {
+pub fn build_placeholders(snap: &ZaiSnapshot, now: Timestamp) -> HashMap<&'static str, String> {
     let session_pct = snap
         .session
         .as_ref()
@@ -60,7 +60,7 @@ pub fn build_placeholders(snap: &ZaiSnapshot, now: DateTime<Utc>) -> HashMap<&'s
     ])
 }
 
-fn window_reset(w: &Option<UsageWindow>) -> Option<DateTime<Utc>> {
+fn window_reset(w: &Option<UsageWindow>) -> Option<Timestamp> {
     w.as_ref().and_then(|w| w.resets_at)
 }
 
@@ -80,7 +80,7 @@ pub fn render(
     snap: &ZaiSnapshot,
     theme: &Theme,
     opts: &RenderOpts,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> WaybarOutput {
     let class = Class::from(severity(snap));
     let format = opts
@@ -117,7 +117,7 @@ fn render_tooltip(
     outcome: &VendorOutcome,
     snap: &ZaiSnapshot,
     theme: &Theme,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> String {
     let blue = &theme.blue;
     let dim = &theme.dim;
@@ -183,7 +183,7 @@ fn push_window(
     label: &str,
     w: &UsageWindow,
     theme: &Theme,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     let color = severity_color(severity_for(w.utilization_pct), theme);
     let bar = pango::progress_bar(w.utilization_pct, color, theme, None);
@@ -215,22 +215,24 @@ impl From<FetchOutcome> for VendorOutcome {
 
 #[cfg(test)]
 mod tests {
+    use jiff::SignedDuration;
+
     use super::*;
     use crate::usage::{UsageWindow, ZaiSnapshot};
 
     fn sample_snap() -> ZaiSnapshot {
-        let now = Utc::now();
+        let now = Timestamp::now();
         ZaiSnapshot {
             plan: "GLM Coding Pro".into(),
             session: Some(UsageWindow {
                 utilization_pct: 42,
-                resets_at: Some(now + chrono::Duration::hours(2)),
-                window_duration: chrono::Duration::hours(5),
+                resets_at: Some(now + SignedDuration::from_hours(2)),
+                window_duration: SignedDuration::from_hours(5),
             }),
             weekly: Some(UsageWindow {
                 utilization_pct: 15,
-                resets_at: Some(now + chrono::Duration::days(3)),
-                window_duration: chrono::Duration::days(7),
+                resets_at: Some(now + SignedDuration::from_hours(3 * 24)),
+                window_duration: SignedDuration::from_hours(7 * 24),
             }),
             mcp: None,
         }
@@ -260,7 +262,7 @@ mod tests {
     fn default_format_renders_session_pct() {
         let snap = sample_snap();
         let oc = outcome(snap.clone());
-        let out = render(&oc, &snap, &Theme::default(), &opts(), Utc::now());
+        let out = render(&oc, &snap, &Theme::default(), &opts(), Timestamp::now());
         assert!(out.text.contains("42%"));
     }
 
@@ -268,7 +270,7 @@ mod tests {
     fn tooltip_contains_all_windows_present() {
         let snap = sample_snap();
         let oc = outcome(snap.clone());
-        let out = render(&oc, &snap, &Theme::default(), &opts(), Utc::now());
+        let out = render(&oc, &snap, &Theme::default(), &opts(), Timestamp::now());
         assert!(out.tooltip.contains("Session"));
         assert!(out.tooltip.contains("Weekly"));
         assert!(!out.tooltip.contains("MCP"));
@@ -283,7 +285,7 @@ mod tests {
             mcp: None,
         };
         let oc = outcome(snap.clone());
-        let out = render(&oc, &snap, &Theme::default(), &opts(), Utc::now());
+        let out = render(&oc, &snap, &Theme::default(), &opts(), Timestamp::now());
         assert!(out.tooltip.contains("no usage windows reported"));
     }
 
@@ -300,7 +302,7 @@ mod tests {
         let oc = outcome(snap.clone());
         let mut o = opts();
         o.tooltip_format = Some("S:{zai_session_pct} W:{zai_weekly_pct}".into());
-        let out = render(&oc, &snap, &Theme::default(), &o, Utc::now());
+        let out = render(&oc, &snap, &Theme::default(), &o, Timestamp::now());
         assert_eq!(out.tooltip, "S:42 W:15");
     }
 }

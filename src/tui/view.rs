@@ -157,7 +157,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
     let Some(tab) = app.tabs.get(app.active) else {
         return;
     };
-    let sections = panels::sections_for(tab, chrono::Utc::now(), 5);
+    let sections = panels::sections_for(tab, jiff::Timestamp::now(), 5);
     panels::render(f, inner, &app.theme, &sections);
 }
 

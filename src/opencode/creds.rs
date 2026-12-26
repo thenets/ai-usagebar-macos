@@ -13,7 +13,7 @@
 //! The `opencode-go` entry is preferred; the Zen (`opencode`) workspace key is
 //! accepted as a fallback because the usage endpoint takes any workspace key.
 //!
-//! Like `anthropic::keychain`, the SQLite read shells out to the system
+//! The SQLite read uses the system
 //! `sqlite3(1)` instead of linking a SQLite crate — it ships with macOS and
 //! keeps the dependency tree untouched.
 
@@ -94,10 +94,12 @@ fn read_db(db: &Path) -> Option<String> {
          LIMIT 1;"
     );
     let out = Command::new("/usr/bin/sqlite3")
+        // Do not execute commands from a user sqlite3 startup file.
+        .args(["-init", "/dev/null"])
         .arg("-readonly")
         .arg("-batch")
         .arg("-noheader")
-        .arg(db)
+        .arg(db.canonicalize().ok()?)
         .arg(sql)
         .output()
         .ok()?;

@@ -4,6 +4,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 pub type Result<T> = std::result::Result<T, AppError>;
 
@@ -34,10 +35,12 @@ pub enum AppError {
     Transport(String),
 
     /// HTTP request reached the server but returned a non-2xx status.
-    /// Carries the code + best-effort body so the widget can populate
-    /// `.last_error` for the tooltip.
+    /// The body is a local summary, never untrusted response text.
     #[error("HTTP {status}: {body}")]
     Http { status: u16, body: String },
+
+    #[error("HTTP 429: Rate limited")]
+    RateLimited { retry_after: Option<Duration> },
 
     /// API returned 2xx but the body did not match our expected schema.
     /// Treated like an HTTP error for tooltip purposes, but logged separately
@@ -50,8 +53,8 @@ pub enum AppError {
     Json(#[from] serde_json::Error),
 
     /// TOML config parse failure.
-    #[error("toml error: {0}")]
-    Toml(#[from] toml::de::Error),
+    #[error("Invalid TOML configuration")]
+    Toml,
 
     /// Catch-all for unexpected conditions (cache lock contention, etc.).
     #[error("{0}")]
@@ -59,6 +62,15 @@ pub enum AppError {
 }
 
 impl AppError {
+    pub(crate) fn rate_limited(response: &reqwest::Response) -> Self {
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| parse_retry_after(s, SystemTime::now()));
+        Self::RateLimited { retry_after }
+    }
+
     /// Convenience for non-pathful I/O.
     pub fn io_at(path: impl Into<PathBuf>, source: io::Error) -> Self {
         AppError::Io {
@@ -79,14 +91,41 @@ impl AppError {
 impl From<reqwest::Error> for AppError {
     fn from(err: reqwest::Error) -> Self {
         if err.is_timeout() || err.is_connect() || err.is_request() {
-            return AppError::Transport(err.to_string());
+            return AppError::Transport(err.without_url().to_string());
         }
         if let Some(status) = err.status() {
             return AppError::Http {
                 status: status.as_u16(),
-                body: err.to_string(),
+                body: err.without_url().to_string(),
             };
         }
-        AppError::Other(err.to_string())
+        AppError::Other(err.without_url().to_string())
+    }
+}
+
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(now)
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn retry_after_accepts_http_dates_and_seconds() {
+        let now = SystemTime::UNIX_EPOCH;
+        let minute = Some(Duration::from_secs(60));
+        assert_eq!(parse_retry_after("60", now), minute);
+        assert_eq!(
+            parse_retry_after("Thu, 01 Jan 1970 00:01:00 GMT", now),
+            minute
+        );
+        assert_eq!(parse_retry_after("nonsense", now), None);
     }
 }

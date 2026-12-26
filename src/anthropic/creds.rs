@@ -2,9 +2,10 @@
 //! CLI maintains. Mirrors claudebar:330-333 (read) and claudebar:447-452 (write).
 //!
 //! On macOS the file often doesn't exist: recent Claude Code builds keep the
-//! same JSON in the login Keychain instead. When the file is absent we transom
-//! over to [`keychain`] so subscription usage works there too.
+//! same JSON in the login Keychain instead. When the file is absent, read the
+//! existing item through [`keychain`].
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -16,13 +17,13 @@ use crate::error::{AppError, Result};
 use super::keychain;
 
 /// Disk shape (matches claudebar's jq paths).
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct CredentialsFile {
     #[serde(rename = "claudeAiOauth")]
     pub claude_ai_oauth: OauthCreds,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct OauthCreds {
     #[serde(rename = "accessToken")]
     pub access_token: String,
@@ -41,6 +42,18 @@ pub struct OauthCreds {
     /// drop information when we write back after a refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<serde_json::Value>,
+}
+
+impl fmt::Debug for CredentialsFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialsFile").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for OauthCreds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OauthCreds").finish_non_exhaustive()
+    }
 }
 
 fn de_ms_epoch<'de, D>(d: D) -> std::result::Result<i64, D::Error>
@@ -111,13 +124,35 @@ pub fn default_path() -> Result<PathBuf> {
 }
 
 pub fn read_from(path: &Path) -> Result<CredentialsFile> {
+    read_with_store(path).map(|(creds, _)| creds)
+}
+
+pub(super) enum CredentialStore<'a> {
+    File(&'a Path),
+    #[cfg(target_os = "macos")]
+    Keychain {
+        account: String,
+        default_file: &'a Path,
+    },
+}
+
+pub(super) fn read_with_store(path: &Path) -> Result<(CredentialsFile, CredentialStore<'_>)> {
     match std::fs::read_to_string(path) {
-        Ok(raw) => parse(&raw, &path.display().to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // No file — on macOS the credentials usually live in the Keychain.
-            #[cfg(target_os = "macos")]
-            if let Some(raw) = keychain::read_raw()? {
-                return parse(&raw, "macOS Keychain (Claude Code-credentials)");
+        Ok(raw) => Ok((parse(&raw)?, CredentialStore::File(path))),
+        #[cfg(target_os = "macos")]
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && default_path().is_ok_and(|default| path == default) =>
+        {
+            let account = keychain::account()?;
+            if let Some(raw) = keychain::read_raw(&account)? {
+                return Ok((
+                    parse(&raw)?,
+                    CredentialStore::Keychain {
+                        account,
+                        default_file: path,
+                    },
+                ));
             }
             Err(AppError::io_at(path, e))
         }
@@ -125,52 +160,75 @@ pub fn read_from(path: &Path) -> Result<CredentialsFile> {
     }
 }
 
-/// Parse a credentials JSON blob from any source (`source` only labels errors).
-fn parse(raw: &str, source: &str) -> Result<CredentialsFile> {
-    serde_json::from_str(raw).map_err(|e| {
-        AppError::Credentials(format!(
-            "could not parse {source}: {e}. Run `claude` to re-authenticate."
-        ))
-    })
+fn invalid_credentials() -> AppError {
+    AppError::Credentials(
+        "Could not parse Claude credentials. Run `claude` to re-authenticate.".into(),
+    )
 }
 
-/// Merge a refreshed `claudeAiOauth` into an existing credentials document
-/// (or a fresh `{}`), preserving any unknown top-level fields the Claude CLI
-/// keeps there (e.g. `mcpOAuth`). Pure so the merge is unit-testable without
-/// touching disk or the Keychain.
-fn merge_oauth(existing: Option<&str>, new_oauth: &OauthCreds) -> Result<serde_json::Value> {
-    let mut doc: serde_json::Value = existing
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    if !doc.is_object() {
-        doc = serde_json::json!({});
+fn parse(raw: &str) -> Result<CredentialsFile> {
+    serde_json::from_str(raw).map_err(|_| invalid_credentials())
+}
+
+fn credentials_changed() -> AppError {
+    AppError::Credentials("Claude credentials changed during token refresh".into())
+}
+
+/// Merge only refreshed fields into the latest document for the original session.
+fn merge_oauth(
+    existing: &str,
+    original: &OauthCreds,
+    refreshed: &OauthCreds,
+) -> Result<serde_json::Value> {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(existing).map_err(|_| invalid_credentials())?;
+    let oauth = doc
+        .get_mut("claudeAiOauth")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(invalid_credentials)?;
+    if oauth.get("accessToken").and_then(serde_json::Value::as_str) != Some(&original.access_token)
+        || oauth
+            .get("refreshToken")
+            .and_then(serde_json::Value::as_str)
+            != Some(&original.refresh_token)
+    {
+        return Err(credentials_changed());
     }
-    doc.as_object_mut().expect("just ensured object").insert(
-        "claudeAiOauth".into(),
-        serde_json::to_value(new_oauth).map_err(AppError::Json)?,
+
+    oauth.insert("accessToken".into(), refreshed.access_token.clone().into());
+    oauth.insert(
+        "refreshToken".into(),
+        refreshed.refresh_token.clone().into(),
     );
+    oauth.insert("expiresAt".into(), refreshed.expires_at_ms.into());
     Ok(doc)
 }
 
-/// Persist updated credentials, preserving any unknown top-level fields the
-/// Claude CLI might have added. Writes back to wherever the creds actually
-/// live: the file if present, otherwise (macOS) the Keychain item — keeping a
-/// single shared source of truth with Claude Code instead of forking a stale
-/// copy and rotating the refresh token out from under it.
-pub fn write_back(path: &Path, new_oauth: &OauthCreds) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    if !path.exists()
-        && let Some(existing) = keychain::read_raw()?
-    {
-        let doc = merge_oauth(Some(&existing), new_oauth)?;
-        let json = serde_json::to_string(&doc).map_err(AppError::Json)?;
-        return keychain::write_raw(&json);
+impl CredentialStore<'_> {
+    pub(super) fn write_back(&self, original: &OauthCreds, refreshed: &OauthCreds) -> Result<()> {
+        match self {
+            Self::File(path) => {
+                let existing =
+                    std::fs::read_to_string(path).map_err(|e| AppError::io_at(*path, e))?;
+                let doc = merge_oauth(&existing, original, refreshed)?;
+                let bytes = serde_json::to_vec_pretty(&doc).map_err(|_| invalid_credentials())?;
+                atomic_write(path, &bytes)
+            }
+            #[cfg(target_os = "macos")]
+            Self::Keychain {
+                account,
+                default_file,
+            } => keychain::update_raw(account, |raw| {
+                match std::fs::symlink_metadata(default_file) {
+                    Ok(_) => return Err(credentials_changed()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(AppError::io_at(*default_file, e)),
+                }
+                let doc = merge_oauth(raw, original, refreshed)?;
+                serde_json::to_string(&doc).map_err(|_| invalid_credentials())
+            }),
+        }
     }
-
-    let existing = std::fs::read_to_string(path).ok();
-    let doc = merge_oauth(existing.as_deref(), new_oauth)?;
-    let bytes = serde_json::to_vec_pretty(&doc).map_err(AppError::Json)?;
-    atomic_write(path, &bytes)
 }
 
 #[cfg(test)]
@@ -211,6 +269,8 @@ mod tests {
         );
         let creds = read_from(f.path()).unwrap();
         assert_eq!(creds.claude_ai_oauth.access_token, "AT");
+        assert_eq!(format!("{creds:?}"), "CredentialsFile { .. }");
+        assert_eq!(format!("{:?}", creds.claude_ai_oauth), "OauthCreds { .. }");
         assert_eq!(creds.claude_ai_oauth.expires_at_ms, 1735000000000);
         assert_eq!(creds.claude_ai_oauth.plan_label(), "Max 5x");
     }
@@ -267,19 +327,16 @@ mod tests {
 
     #[test]
     fn malformed_file_returns_credentials_error() {
-        let f = write_creds("not json");
+        let f = write_creds(r#"{"claudeAiOauth":"mock-secret-in-malformed-creds"}"#);
         let err = read_from(f.path()).unwrap_err();
         assert!(matches!(err, AppError::Credentials(_)));
+        assert!(!format!("{err:?}").contains("mock-secret-in-malformed-creds"));
     }
 
-    // Linux-only: a missing file with no Keychain fallback is an I/O error,
-    // not a parse error. Gated off macOS so we never read the developer's real
-    // Keychain item (which would both flake and surface a live token).
-    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn read_from_missing_file_is_io_error() {
-        let path = std::path::Path::new("/nonexistent/ai-usagebar/.credentials.json");
-        let err = read_from(path).unwrap_err();
+    fn explicit_missing_file_returns_io_error() {
+        let dir = TempDir::new().unwrap();
+        let err = read_from(&dir.path().join("explicit.json")).unwrap_err();
         assert!(matches!(err, AppError::Io { .. }));
     }
 
@@ -313,66 +370,58 @@ mod tests {
         );
     }
 
+    const ORIGINAL: &str =
+        r#"{"claudeAiOauth":{"accessToken":"old","refreshToken":"old-rt","expiresAt":0}}"#;
+
+    fn refreshed_oauth(original: &OauthCreds) -> OauthCreds {
+        let mut refreshed = original.clone();
+        refreshed.access_token = "new".into();
+        refreshed.refresh_token = "new-rt".into();
+        refreshed.expires_at_ms = 4321;
+        refreshed
+    }
+
     #[test]
-    fn merge_oauth_preserves_unknown_top_level_fields() {
-        let existing = r#"{"claudeAiOauth":{"accessToken":"OLD"},"mcpOAuth":{"x":1}}"#;
-        let new_oauth = OauthCreds {
-            access_token: "NEW".into(),
-            refresh_token: "RT".into(),
-            expires_at_ms: 99,
-            subscription_type: "max".into(),
-            rate_limit_tier: "".into(),
-            scopes: None,
-        };
-        let doc = merge_oauth(Some(existing), &new_oauth).unwrap();
+    fn write_back_preserves_latest_metadata() {
+        let (_dir, path) = write_creds_closed(ORIGINAL);
+        let (creds, store) = read_with_store(&path).unwrap();
+        let latest = r#"{"claudeAiOauth":{
+            "accessToken":"old","refreshToken":"old-rt","expiresAt":0,
+            "subscriptionType":"max","newField":true
+        },"mcpOAuth":{"x":1}}"#;
+        std::fs::write(&path, latest).unwrap();
+
+        let original = creds.claude_ai_oauth;
+        store
+            .write_back(&original, &refreshed_oauth(&original))
+            .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["mcpOAuth"]["x"], 1);
-        assert_eq!(doc["claudeAiOauth"]["accessToken"], "NEW");
-        assert_eq!(doc["claudeAiOauth"]["expiresAt"], 99);
+        assert_eq!(doc["claudeAiOauth"]["newField"], true);
+        assert_eq!(doc["claudeAiOauth"]["subscriptionType"], "max");
+        assert_eq!(doc["claudeAiOauth"]["accessToken"], "new");
+        assert_eq!(doc["claudeAiOauth"]["refreshToken"], "new-rt");
+        assert_eq!(doc["claudeAiOauth"]["expiresAt"], 4321);
     }
 
     #[test]
-    fn merge_oauth_handles_empty_and_non_object_input() {
-        let new_oauth = OauthCreds {
-            access_token: "A".into(),
-            refresh_token: "R".into(),
-            expires_at_ms: 0,
-            subscription_type: "pro".into(),
-            rate_limit_tier: "".into(),
-            scopes: None,
-        };
-        // None → fresh object.
-        let doc = merge_oauth(None, &new_oauth).unwrap();
-        assert_eq!(doc["claudeAiOauth"]["accessToken"], "A");
-        // Garbage / non-object → discarded, fresh object.
-        let doc = merge_oauth(Some("not json"), &new_oauth).unwrap();
-        assert_eq!(doc["claudeAiOauth"]["accessToken"], "A");
-        let doc = merge_oauth(Some("[1,2,3]"), &new_oauth).unwrap();
-        assert_eq!(doc["claudeAiOauth"]["accessToken"], "A");
-    }
+    fn write_back_rejects_switched_session_and_logout() {
+        let (_dir, path) = write_creds_closed(ORIGINAL);
+        let (creds, store) = read_with_store(&path).unwrap();
+        let original = creds.claude_ai_oauth;
+        let refreshed = refreshed_oauth(&original);
 
-    #[test]
-    fn write_back_round_trips_and_preserves_unknown_fields() {
-        let (_dir, path) = write_creds_closed(
-            r#"{"claudeAiOauth":{
-                "accessToken":"OLD","refreshToken":"OLD","expiresAt": 0,
-                "subscriptionType":"pro","rateLimitTier":""
-            },"someOtherField":"keep me"}"#,
-        );
-        let creds = read_from(&path).unwrap();
-        let new_oauth = OauthCreds {
-            access_token: "NEW".into(),
-            refresh_token: "NEW_RT".into(),
-            expires_at_ms: 1234,
-            subscription_type: "pro".into(),
-            rate_limit_tier: "".into(),
-            scopes: creds.claude_ai_oauth.scopes.clone(),
-        };
-        write_back(&path, &new_oauth).unwrap();
-        // Re-read & verify the unknown field survived.
-        let raw = std::fs::read_to_string(&path).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(v["someOtherField"], "keep me");
-        assert_eq!(v["claudeAiOauth"]["accessToken"], "NEW");
-        assert_eq!(v["claudeAiOauth"]["expiresAt"], 1234);
+        let latest = ORIGINAL.replace("old-rt", "other-rt");
+        std::fs::write(&path, &latest).unwrap();
+        assert!(matches!(
+            store.write_back(&original, &refreshed),
+            Err(AppError::Credentials(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), latest);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(store.write_back(&original, &refreshed).is_err());
+        assert!(!path.exists());
     }
 }

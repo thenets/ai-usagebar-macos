@@ -11,28 +11,53 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use chrono::{DateTime, Local, Utc};
+use jiff::{
+    Timestamp,
+    tz::{Offset, TimeZone},
+};
 
-pub fn local_time_hm(when: DateTime<Utc>) -> String {
-    when.with_timezone(&Local).format("%H:%M").to_string()
+/// Format a UTC timestamp with the numeric offset and 0, 3, 6, or 9
+/// fractional digits, as used by the engine's JSON output.
+pub fn rfc3339(timestamp: Timestamp) -> String {
+    let nanos = timestamp.subsec_nanosecond();
+    let precision = if nanos == 0 {
+        0
+    } else if nanos % 1_000_000 == 0 {
+        3
+    } else if nanos % 1_000 == 0 {
+        6
+    } else {
+        9
+    };
+    format!(
+        "{:.*}",
+        precision,
+        timestamp.display_with_offset(Offset::UTC)
+    )
 }
 
-pub fn local_time_hms(when: DateTime<Utc>) -> String {
-    when.with_timezone(&Local).format("%H:%M:%S").to_string()
+pub fn local_time_hm(when: Timestamp) -> String {
+    time_in_zone(when, TimeZone::system(), "%H:%M")
 }
 
-pub fn updated_at_hm(now: DateTime<Utc>, cache_age: Option<Duration>) -> String {
-    match cache_age {
-        Some(age) => local_time_hm(now - chrono::Duration::from_std(age).unwrap_or_default()),
-        None => "—".to_string(),
-    }
+pub fn local_time_hms(when: Timestamp) -> String {
+    time_in_zone(when, TimeZone::system(), "%H:%M:%S")
 }
 
-pub fn updated_at_hms(now: DateTime<Utc>, cache_age: Option<Duration>) -> String {
-    match cache_age {
-        Some(age) => local_time_hms(now - chrono::Duration::from_std(age).unwrap_or_default()),
-        None => "—".to_string(),
-    }
+fn time_in_zone(when: Timestamp, zone: TimeZone, pattern: &str) -> String {
+    when.to_zoned(zone).strftime(pattern).to_string()
+}
+
+pub fn updated_at_hm(now: Timestamp, cache_age: Option<Duration>) -> String {
+    updated_at(now, cache_age).map_or_else(|| "—".to_string(), local_time_hm)
+}
+
+pub fn updated_at_hms(now: Timestamp, cache_age: Option<Duration>) -> String {
+    updated_at(now, cache_age).map_or_else(|| "—".to_string(), local_time_hms)
+}
+
+fn updated_at(now: Timestamp, cache_age: Option<Duration>) -> Option<Timestamp> {
+    now.checked_sub(cache_age?).ok()
 }
 
 /// Substitute every `{key}` in `template` with `values[key]`. Unknown keys
@@ -84,8 +109,69 @@ where
 mod tests {
     use super::*;
 
+    fn us_eastern() -> TimeZone {
+        // US Eastern DST starts on the second Sunday in March and ends on
+        // the first Sunday in November, both at 02:00 local time.
+        TimeZone::posix("EST5EDT,M3.2.0/2,M11.1.0/2").unwrap()
+    }
+
     fn pm(pairs: &[(&'static str, &str)]) -> HashMap<&'static str, String> {
         placeholders(pairs.iter().map(|(k, v)| (*k, v.to_string())))
+    }
+
+    #[test]
+    fn rfc3339_preserves_numeric_utc_offset_and_fractional_precision() {
+        for (input, expected) in [
+            ("2026-05-23T12:00:00Z", "2026-05-23T12:00:00+00:00"),
+            ("2026-05-23T12:00:00.1Z", "2026-05-23T12:00:00.100+00:00"),
+            (
+                "2026-05-23T12:00:00.10002Z",
+                "2026-05-23T12:00:00.100020+00:00",
+            ),
+            (
+                "1969-12-31T23:59:59.12345678Z",
+                "1969-12-31T23:59:59.123456780+00:00",
+            ),
+        ] {
+            assert_eq!(rfc3339(input.parse().unwrap()), expected);
+        }
+    }
+
+    #[test]
+    fn local_time_uses_the_offset_at_each_dst_transition() {
+        let zone = us_eastern();
+        for (instant, expected) in [
+            ("2026-03-08T06:59:59Z", ("01:59", "01:59:59")),
+            ("2026-03-08T07:00:00Z", ("03:00", "03:00:00")),
+            ("2026-11-01T05:59:59Z", ("01:59", "01:59:59")),
+            ("2026-11-01T06:00:00Z", ("01:00", "01:00:00")),
+        ] {
+            let instant = instant.parse().unwrap();
+            assert_eq!(time_in_zone(instant, zone.clone(), "%H:%M"), expected.0);
+            assert_eq!(time_in_zone(instant, zone.clone(), "%H:%M:%S"), expected.1);
+        }
+    }
+
+    #[test]
+    fn cache_age_crosses_dst_as_elapsed_time() {
+        let now = "2026-03-08T07:30:00.250Z".parse().unwrap();
+        let updated = updated_at(now, Some(Duration::from_millis(3_600_500))).unwrap();
+        let zone = us_eastern();
+        assert_eq!(rfc3339(updated), "2026-03-08T06:29:59.750+00:00");
+        assert_eq!(time_in_zone(updated, zone, "%H:%M:%S"), "01:29:59");
+    }
+
+    #[test]
+    fn unavailable_or_out_of_range_cache_age_renders_em_dash() {
+        assert_eq!(updated_at_hm(Timestamp::UNIX_EPOCH, None), "—");
+        assert_eq!(
+            updated_at_hms(Timestamp::UNIX_EPOCH, Some(Duration::MAX)),
+            "—"
+        );
+        assert_eq!(
+            updated_at_hm(Timestamp::MIN, Some(Duration::from_nanos(1))),
+            "—"
+        );
     }
 
     #[test]

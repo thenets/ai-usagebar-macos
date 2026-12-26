@@ -3,7 +3,7 @@ PREFIX ?= /usr/local
 .PHONY: build install uninstall test smoke clippy fmt clean
 
 build:
-	cargo build --release
+	cargo build --locked --release
 
 install: build
 	install -Dm755 target/release/ai-usagebar     $(DESTDIR)$(PREFIX)/bin/ai-usagebar
@@ -20,14 +20,14 @@ uninstall:
 	rm -rf $(DESTDIR)$(PREFIX)/share/licenses/ai-usagebar
 
 test:
-	cargo test
+	cargo test --locked
 
 smoke:
 	@echo "Running live API smoke tests (requires creds in shell env)..."
-	cargo test --test live -- --ignored --nocapture
+	cargo test --locked --test live -- --ignored --nocapture
 
 clippy:
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --locked --all-targets -- -D warnings
 
 fmt:
 	cargo fmt

@@ -11,7 +11,7 @@
 //! not a flattened shape — so each vendor controls its own presentation while
 //! sharing the pacing math, color thresholds, and Pango primitives.
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 /// A single usage window — generic enough that every vendor with a notion of
 /// "% used vs. when does it reset" can express itself with it.
@@ -21,9 +21,9 @@ use chrono::{DateTime, Utc};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageWindow {
     pub utilization_pct: i32,
-    pub resets_at: Option<DateTime<Utc>>,
+    pub resets_at: Option<Timestamp>,
     /// Window length (used for pacing math).
-    pub window_duration: chrono::Duration,
+    pub window_duration: SignedDuration,
 }
 
 /// Money expressed in cents to dodge float roundoff.
@@ -34,11 +34,8 @@ impl Cents {
     /// Format as `[-]$D.CC`. Negative values render `-$D.CC` (not `$-D.CC`),
     /// matching claudebar's `_fmt_dollars` (claudebar:532-537).
     pub fn fmt_dollars(self) -> String {
-        let (sign, abs) = if self.0 < 0 {
-            ("-", -self.0)
-        } else {
-            ("", self.0)
-        };
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let abs = self.0.unsigned_abs();
         format!("{sign}${}.{:02}", abs / 100, abs % 100)
     }
 }
@@ -58,6 +55,9 @@ pub struct AnthropicSnapshot {
     pub fable: Option<UsageWindow>,
     /// Model-specific weekly quotas discovered from Anthropic's `limits[]`.
     pub model_quotas: Vec<ModelQuota>,
+    /// Per-product split of the weekly window (`seven_day_breakdown`). Empty
+    /// when the endpoint doesn't send one.
+    pub weekly_breakdown: Vec<UsageShare>,
     /// `None` when `extra_usage.is_enabled` is false or the block is absent.
     pub extra: Option<ExtraUsage>,
 }
@@ -68,6 +68,20 @@ pub struct ModelQuota {
     pub window: UsageWindow,
 }
 
+/// One product's slice of a shared window — e.g. Claude Duet's part of the
+/// weekly limit. Not a quota of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageShare {
+    /// Stable vendor key (`claude_duet`).
+    pub key: String,
+    /// Display name (`Claude Duet`).
+    pub name: String,
+    /// Percent of the window's usage that went to this product.
+    pub share_pct: i32,
+    /// Percent of the window's limit this product used.
+    pub limit_pct: i32,
+}
+
 /// "Extra usage" pay-as-you-go block (claudebar's `extra_usage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtraUsage {
@@ -76,13 +90,14 @@ pub struct ExtraUsage {
 }
 
 impl ExtraUsage {
-    /// Integer percentage of the monthly limit consumed (0..=100, saturating
-    /// at 0 when limit is non-positive — matches claudebar:540-542).
+    /// Integer percentage of the monthly limit consumed, or zero when the
+    /// limit is non-positive. Overages can exceed 100%.
     pub fn percent(self) -> i32 {
         if self.limit.0 <= 0 {
             0
         } else {
-            ((self.spent.0 * 100) / self.limit.0) as i32
+            let percent = (i128::from(self.spent.0) * 100) / i128::from(self.limit.0);
+            percent.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
         }
     }
 }
@@ -131,10 +146,9 @@ pub enum VendorSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiSnapshot {
     pub plan: String,
-    /// 5h window (Codex `rate_limit.primary_window`).
-    pub session: UsageWindow,
-    /// 7d window (Codex `rate_limit.secondary_window`).
-    pub weekly: UsageWindow,
+    /// A weekly-only account has no session window.
+    pub session: Option<UsageWindow>,
+    pub weekly: Option<UsageWindow>,
     /// Optional 7d code-review bucket.
     pub code_review: Option<UsageWindow>,
     /// Optional credit balance + approximate message-count ranges.
@@ -266,13 +280,12 @@ pub fn anthropic_severity(snap: &AnthropicSnapshot) -> crate::pacing::PaceSeveri
 mod tests {
     use super::*;
     use crate::pacing::PaceSeverity;
-    use chrono::Duration;
 
     fn w(pct: i32) -> UsageWindow {
         UsageWindow {
             utilization_pct: pct,
             resets_at: None,
-            window_duration: Duration::hours(5),
+            window_duration: SignedDuration::from_hours(5),
         }
     }
 
@@ -284,6 +297,7 @@ mod tests {
             sonnet: sonnet.map(w),
             fable: None,
             model_quotas: Vec::new(),
+            weekly_breakdown: Vec::new(),
             extra: extra.map(|(limit, spent)| ExtraUsage {
                 limit: Cents(limit),
                 spent: Cents(spent),
@@ -304,6 +318,27 @@ mod tests {
         // claudebar bug-fix: never "$-1.-50" — sign goes before the dollar sign.
         assert_eq!(Cents(-150).fmt_dollars(), "-$1.50");
         assert_eq!(Cents(-1).fmt_dollars(), "-$0.01");
+    }
+
+    #[test]
+    fn extreme_cents_keep_their_magnitude() {
+        assert_eq!(Cents(i64::MIN).fmt_dollars(), "-$92233720368547758.08");
+        assert_eq!(Cents(i64::MAX).fmt_dollars(), "$92233720368547758.07");
+    }
+
+    #[test]
+    fn extreme_spending_preserves_or_saturates_the_percentage() {
+        let percent = |limit, spent| {
+            ExtraUsage {
+                limit: Cents(limit),
+                spent: Cents(spent),
+            }
+            .percent()
+        };
+        assert_eq!(percent(i64::MAX, i64::MAX), 100);
+        assert_eq!(percent(1, i64::MAX), i32::MAX);
+        assert_eq!(percent(1, i64::MIN), i32::MIN);
+        assert_eq!(percent(100, 125), 125);
     }
 
     #[test]

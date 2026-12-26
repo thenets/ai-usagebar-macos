@@ -5,9 +5,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use chrono::Utc;
+use jiff::Timestamp;
 
-use crate::cache::{Cache, acquire_lock};
+use crate::cache::{Cache, acquire_lock, status_message};
 use crate::error::{AppError, Result};
 use crate::usage::AnthropicSnapshot;
 
@@ -17,10 +17,7 @@ use super::types::UsageResponse;
 
 pub const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 pub const USAGE_BETA_HEADER: &str = "oauth-2025-04-20";
-/// The usage endpoint rate-limits hard unless the request carries a Claude Code
-/// `User-Agent`. The exact patch version isn't validated, so a stable recent
-/// `claude-code/<version>` (what the official client sends) is fine.
-pub const USAGE_USER_AGENT: &str = "claude-code/2.1.183";
+pub const USAGE_USER_AGENT: &str = crate::http::USER_AGENT;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(25);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(45);
@@ -54,9 +51,7 @@ pub struct FetchOutcome {
     pub cache_age: Option<Duration>,
 }
 
-/// High-level entry point. Reads creds, refreshes if needed, fetches usage,
-/// writes back the cache, and returns the snapshot — falling back to cache on
-/// failure. All under a flock so multi-monitor Waybar instances coexist.
+/// Read usage without modifying the CLI's credential store.
 pub async fn fetch_snapshot(
     client: &reqwest::Client,
     creds_path: &Path,
@@ -64,20 +59,66 @@ pub async fn fetch_snapshot(
     endpoints: &Endpoints,
     cache_ttl: Duration,
 ) -> Result<FetchOutcome> {
+    fetch_snapshot_with_policy(client, creds_path, cache, endpoints, cache_ttl, false).await
+}
+
+/// Only an explicit opt-in allows refresh against the shared CLI session.
+pub async fn fetch_snapshot_with_policy(
+    client: &reqwest::Client,
+    creds_path: &Path,
+    cache: &Cache,
+    endpoints: &Endpoints,
+    cache_ttl: Duration,
+    allow_token_refresh: bool,
+) -> Result<FetchOutcome> {
     cache.ensure_dir()?;
     let _lock = acquire_lock(&cache.lock_path(), LOCK_TIMEOUT)?;
 
-    // Fast path: cache is fresh, no work needed. We still need creds for the
-    // plan label though, so read them either way.
-    let mut creds = creds::read_from(creds_path)?;
-    let plan_label = creds.claude_ai_oauth.plan_label();
+    let mut revision = cache.begin_session()?;
+    let result = fetch_locked(
+        client,
+        creds_path,
+        cache,
+        endpoints,
+        cache_ttl,
+        allow_token_refresh,
+        &mut revision,
+    )
+    .await;
+    cache.verify_session(&revision)?;
+    result
+}
 
+async fn fetch_locked(
+    client: &reqwest::Client,
+    creds_path: &Path,
+    cache: &Cache,
+    endpoints: &Endpoints,
+    cache_ttl: Duration,
+    allow_token_refresh: bool,
+    revision: &mut Option<String>,
+) -> Result<FetchOutcome> {
+    if let Some(delay) = cache.rate_limit_remaining() {
+        let plan_label = cache.read_plan_hint().unwrap_or_else(|| "Unknown".into());
+        return rate_limited(cache, plan_label, delay);
+    }
     if let Some(bytes) = cache.fresh_payload(cache_ttl)? {
-        return Ok(reuse_cache(bytes, plan_label, cache, false));
+        let plan_label = cache.read_plan_hint().unwrap_or_else(|| {
+            let label = creds::read_from(creds_path)
+                .map(|creds| creds.claude_ai_oauth.plan_label())
+                .unwrap_or_else(|_| "Unknown".into());
+            cache.write_plan_hint(&label);
+            label
+        });
+        return Ok(reuse_cache(bytes, plan_label, cache, cache.is_stale()));
     }
 
+    let (mut creds, store) = creds::read_with_store(creds_path)?;
+    let plan_label = creds.claude_ai_oauth.plan_label();
+    cache.write_plan_hint(&plan_label);
+
     // Maybe refresh.
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let stale_token = oauth::needs_refresh(creds.claude_ai_oauth.expires_at_secs(), now);
     let have_refresh = oauth::can_refresh(&creds.claude_ai_oauth.refresh_token);
     if stale_token && !have_refresh {
@@ -89,7 +130,7 @@ pub async fn fetch_snapshot(
         // access token: only the real usage request decides whether to fall
         // back to cache.
         cache.clear_last_error();
-    } else if stale_token {
+    } else if stale_token && allow_token_refresh {
         match tokio::time::timeout(
             REFRESH_TIMEOUT,
             oauth::refresh(
@@ -101,30 +142,45 @@ pub async fn fetch_snapshot(
         .await
         {
             Ok(Ok(rr)) => {
-                creds.claude_ai_oauth.access_token = rr.access_token;
+                let mut refreshed = creds.claude_ai_oauth.clone();
+                refreshed.access_token = rr.access_token;
                 if let Some(new_rt) = rr.refresh_token {
-                    creds.claude_ai_oauth.refresh_token = new_rt;
+                    refreshed.refresh_token = new_rt;
                 }
-                creds.claude_ai_oauth.expires_at_ms =
-                    Utc::now().timestamp_millis() + (rr.expires_in as i64) * 1000;
-                // Best-effort persist; the refresh worked, so callers should
-                // still see fresh data even if writing the cred file failed.
-                let _ = creds::write_back(creds_path, &creds.claude_ai_oauth);
+                let expires_ms = i64::try_from(rr.expires_in)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1000);
+                refreshed.expires_at_ms =
+                    Timestamp::now().as_millisecond().saturating_add(expires_ms);
+                if store
+                    .write_back(&creds.claude_ai_oauth, &refreshed)
+                    .is_err()
+                {
+                    return auth_failure(cache);
+                }
+                *revision = cache.begin_session()?;
+                let current = creds::read_from(creds_path)?.claude_ai_oauth;
+                if current.access_token != refreshed.access_token
+                    || current.refresh_token != refreshed.refresh_token
+                {
+                    return auth_failure(cache);
+                }
+                cache.write_plan_hint(&plan_label);
+                creds.claude_ai_oauth = refreshed;
             }
-            Ok(Err(AppError::Http { status, body })) => {
-                cache.write_last_error(status, &body);
-                return handle_auth_failure(cache, plan_label, false);
+            Ok(Err(AppError::RateLimited { retry_after })) => {
+                let delay = cache.record_rate_limit(retry_after)?;
+                return rate_limited(cache, plan_label, delay);
             }
+            Ok(Err(AppError::Http {
+                status: 500..=599 | 408,
+                ..
+            })) => return fallback_to_cache_silent(cache, plan_label),
             Ok(Err(e)) if e.is_transient() => {
-                return handle_auth_failure(cache, plan_label, true);
+                return fallback_to_cache_silent(cache, plan_label);
             }
-            Ok(Err(e)) => {
-                cache.write_last_error(0, &e.to_string());
-                return handle_auth_failure(cache, plan_label, false);
-            }
-            Err(_elapsed) => {
-                return handle_auth_failure(cache, plan_label, true);
-            }
+            Ok(Err(_)) => return auth_failure(cache),
+            Err(_) => return fallback_to_cache_silent(cache, plan_label),
         }
     }
 
@@ -136,8 +192,10 @@ pub async fn fetch_snapshot(
     .await
     {
         Ok(Ok(bytes)) => {
+            let Ok(snap) = parse_payload(&bytes, plan_label.clone()) else {
+                return usage_failure(cache, plan_label, 0);
+            };
             cache.write_payload(&bytes)?;
-            let snap = parse_payload(&bytes, plan_label.clone())?;
             Ok(FetchOutcome {
                 snapshot: snap,
                 stale: false,
@@ -145,20 +203,13 @@ pub async fn fetch_snapshot(
                 cache_age: Some(Duration::ZERO),
             })
         }
-        Ok(Err(AppError::Http { status, body })) => {
-            cache.mark_stale();
-            cache.write_last_error(status, &body);
-            fallback_to_cache(cache, plan_label, Some((status, body)))
+        Ok(Err(AppError::RateLimited { retry_after })) => {
+            let delay = cache.record_rate_limit(retry_after)?;
+            rate_limited(cache, plan_label, delay)
         }
-        Ok(Err(e)) if e.is_transient() => {
-            // Reuse cache silently; no last_error write.
-            fallback_to_cache_silent(cache, plan_label)
-        }
-        Ok(Err(e)) => {
-            cache.mark_stale();
-            cache.write_last_error(0, &e.to_string());
-            fallback_to_cache(cache, plan_label, Some((0, e.to_string())))
-        }
+        Ok(Err(AppError::Http { status, .. })) => usage_failure(cache, plan_label, status),
+        Ok(Err(e)) if e.is_transient() => fallback_to_cache_silent(cache, plan_label),
+        Ok(Err(_)) => usage_failure(cache, plan_label, 0),
         Err(_elapsed) => fallback_to_cache_silent(cache, plan_label),
     }
 }
@@ -174,49 +225,45 @@ fn reuse_cache(bytes: Vec<u8>, plan_label: String, cache: &Cache, stale: bool) -
     }
 }
 
-fn fallback_to_cache(
-    cache: &Cache,
-    plan_label: String,
-    last_error: Option<(u16, String)>,
-) -> Result<FetchOutcome> {
-    let Some(bytes) = cache.maybe_payload()? else {
-        return Err(AppError::Other("no usable cache".into()));
-    };
-    let snap = parse_payload(&bytes, plan_label)?;
-    Ok(FetchOutcome {
-        snapshot: snap,
-        stale: true,
-        last_error,
-        cache_age: cache.payload_age(),
-    })
+fn usage_failure(cache: &Cache, plan_label: String, code: u16) -> Result<FetchOutcome> {
+    if matches!(code, 401 | 403) {
+        return auth_failure(cache);
+    }
+    cache.mark_stale();
+    cache.write_last_error(code, "");
+    fallback_to_cache(cache, plan_label, AppError::Other("no usable cache".into()))
+}
+
+fn rate_limited(cache: &Cache, plan_label: String, delay: Duration) -> Result<FetchOutcome> {
+    let mut outcome = fallback_to_cache(
+        cache,
+        plan_label,
+        AppError::RateLimited {
+            retry_after: Some(delay),
+        },
+    )?;
+    outcome.last_error = Some((429, status_message(429).into()));
+    Ok(outcome)
 }
 
 fn fallback_to_cache_silent(cache: &Cache, plan_label: String) -> Result<FetchOutcome> {
-    let Some(bytes) = cache.maybe_payload()? else {
-        return Err(AppError::Transport(
-            "no cache and network unreachable".into(),
-        ));
-    };
-    let snap = parse_payload(&bytes, plan_label)?;
-    Ok(FetchOutcome {
-        snapshot: snap,
-        stale: true,
-        last_error: cache.read_last_error(),
-        cache_age: cache.payload_age(),
-    })
+    fallback_to_cache(
+        cache,
+        plan_label,
+        AppError::Transport("no cache and network unreachable".into()),
+    )
 }
 
-fn handle_auth_failure(cache: &Cache, plan_label: String, transient: bool) -> Result<FetchOutcome> {
+fn auth_failure(cache: &Cache) -> Result<FetchOutcome> {
+    cache.discard_snapshot()?;
+    Err(AppError::Credentials(
+        "Claude session unavailable. Sign in again with Claude Code.".into(),
+    ))
+}
+
+fn fallback_to_cache(cache: &Cache, plan_label: String, error: AppError) -> Result<FetchOutcome> {
     let Some(bytes) = cache.maybe_payload()? else {
-        return if transient {
-            Err(AppError::Transport(
-                "no cache and refresh failed transiently".into(),
-            ))
-        } else {
-            Err(AppError::Credentials(
-                "token refresh failed; run `claude` to re-auth".into(),
-            ))
-        };
+        return Err(error);
     };
     let snap = parse_payload(&bytes, plan_label)?;
     Ok(FetchOutcome {
@@ -228,7 +275,8 @@ fn handle_auth_failure(cache: &Cache, plan_label: String, transient: bool) -> Re
 }
 
 fn parse_payload(bytes: &[u8], plan_label: String) -> Result<AnthropicSnapshot> {
-    let resp: UsageResponse = serde_json::from_slice(bytes)?;
+    let resp: UsageResponse = serde_json::from_slice(bytes)
+        .map_err(|_| AppError::Schema("invalid Anthropic usage response".into()))?;
     Ok(resp.into_snapshot(plan_label))
 }
 
@@ -241,31 +289,12 @@ async fn fetch_usage(client: &reqwest::Client, url: &str, creds: &OauthCreds) ->
         .get(url)
         .header("Authorization", format!("Bearer {}", creds.access_token))
         .header("anthropic-beta", USAGE_BETA_HEADER)
-        // These four headers are exactly what the endpoint accepts — the
-        // `User-Agent` is load-bearing (without it the endpoint 429s hard).
         .header("User-Agent", USAGE_USER_AGENT)
         .header("Content-Type", "application/json")
         .send()
         .await?;
 
-    let status = resp.status();
-    let bytes = resp.bytes().await?;
-
-    if status.is_success() {
-        // Validate it's a usage shape — keep claudebar's "must have five_hour"
-        // sanity check (claudebar:385).
-        let _: UsageResponse = serde_json::from_slice(&bytes)
-            .map_err(|e| AppError::Schema(format!("usage response unparseable: {e}")))?;
-        Ok(bytes.to_vec())
-    } else {
-        let body = String::from_utf8_lossy(&bytes).into_owned();
-        let msg =
-            oauth::parse_error_body(&body).unwrap_or_else(|| body.chars().take(200).collect());
-        Err(AppError::Http {
-            status: status.as_u16(),
-            body: msg,
-        })
-    }
+    crate::http::usage_body(resp).await
 }
 
 #[cfg(test)]
@@ -277,7 +306,7 @@ mod tests {
     fn future_creds() -> NamedTempFile {
         let mut f = NamedTempFile::new().unwrap();
         // Expires 1 hour from now → no refresh needed in tests.
-        let expires_ms = (Utc::now().timestamp_millis()) + 3_600_000;
+        let expires_ms = (Timestamp::now().as_millisecond()) + 3_600_000;
         let s = format!(
             r#"{{"claudeAiOauth":{{
                 "accessToken":"AT","refreshToken":"RT",
@@ -294,7 +323,7 @@ mod tests {
     /// shape recent Claude Code builds leave in the shared credential blob.
     fn expired_creds_no_refresh() -> NamedTempFile {
         let mut f = NamedTempFile::new().unwrap();
-        let expires_ms = (Utc::now().timestamp_millis()) - 3_600_000; // 1h ago
+        let expires_ms = (Timestamp::now().as_millisecond()) - 3_600_000; // 1h ago
         let s = format!(
             r#"{{"claudeAiOauth":{{
                 "accessToken":"AT","refreshToken":"",
@@ -377,6 +406,21 @@ mod tests {
         m.assert_async().await;
         // Cache should now exist.
         assert!(cache.maybe_payload().unwrap().is_some());
+
+        // Use an existing invalid file so the test cannot access Keychain even
+        // if credential lookup regresses.
+        std::fs::write(creds.path(), "invalid credentials").unwrap();
+        let cached = fetch_snapshot(
+            &client,
+            creds.path(),
+            &cache,
+            &endpoints,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached.snapshot.plan, "Max 5x");
+        assert!(!cached.stale);
     }
 
     #[tokio::test]
@@ -417,7 +461,7 @@ mod tests {
         assert_eq!(outcome.last_error.as_ref().map(|(c, _)| *c), Some(429));
         assert_eq!(
             outcome.last_error.as_ref().map(|(_, m)| m.as_str()),
-            Some("slow down")
+            Some("Rate limited")
         );
     }
 

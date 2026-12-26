@@ -1,15 +1,19 @@
 //! Read and write `~/.codex/auth.json` — the OAuth state the OpenAI Codex CLI
 //! maintains. Mirrors codexbar's jq paths.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::atomic_write;
 use crate::error::{AppError, Result};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+use super::oauth::RefreshResponse;
+
+#[derive(Clone, Deserialize, Serialize)]
 pub struct AuthFile {
     pub tokens: Tokens,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -18,7 +22,7 @@ pub struct AuthFile {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Tokens {
     pub access_token: String,
     pub refresh_token: String,
@@ -33,6 +37,18 @@ pub struct Tokens {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl fmt::Debug for AuthFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthFile").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tokens").finish_non_exhaustive()
+    }
+}
+
 /// Default location: `~/.codex/auth.json` (Unix/macOS) or
 /// `%USERPROFILE%\.codex\auth.json` (Windows).
 ///
@@ -44,25 +60,67 @@ pub fn default_path() -> Result<PathBuf> {
 
 pub fn read_from(path: &Path) -> Result<AuthFile> {
     let raw = std::fs::read_to_string(path).map_err(|e| AppError::io_at(path, e))?;
-    serde_json::from_str(&raw).map_err(|e| {
-        AppError::Credentials(format!(
-            "could not parse {}: {e}. Run `codex login` to re-authenticate.",
-            path.display()
-        ))
+    serde_json::from_str(&raw).map_err(|_| {
+        AppError::Credentials(
+            "Could not parse Codex credentials. Run `codex login` to re-authenticate.".into(),
+        )
     })
 }
 
-/// Persist updated tokens, preserving any unknown fields. Atomic.
-pub fn write_back(path: &Path, auth: &AuthFile) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(auth).map_err(AppError::Json)?;
-    atomic_write(path, &bytes)
+/// Persist a refresh only if the original session still owns this file.
+pub(super) fn write_back(
+    path: &Path,
+    original: &AuthFile,
+    refreshed: RefreshResponse,
+    now: Timestamp,
+) -> Result<AuthFile> {
+    let mut latest = read_from(path)?;
+    let tokens = &mut latest.tokens;
+    if tokens.access_token != original.tokens.access_token
+        || tokens.refresh_token != original.tokens.refresh_token
+        || tokens.id_token != original.tokens.id_token
+        || tokens.account_id != original.tokens.account_id
+        || latest.extra.get("auth_mode") != original.extra.get("auth_mode")
+        || latest.extra.get("OPENAI_API_KEY") != original.extra.get("OPENAI_API_KEY")
+    {
+        return Err(AppError::Credentials(
+            "Codex credentials changed during token refresh".into(),
+        ));
+    }
+
+    tokens.access_token = refreshed.access_token;
+    if let Some(refresh_token) = refreshed.refresh_token {
+        tokens.refresh_token = refresh_token;
+    }
+    if let Some(id_token) = refreshed.id_token {
+        tokens.id_token = id_token;
+        tokens.expires_at = None;
+    }
+    if let Some(expiry) = refreshed
+        .expires_in
+        .and_then(|seconds| i64::try_from(seconds).ok())
+        .map(SignedDuration::from_secs)
+        .and_then(|delta| now.checked_add(delta).ok())
+    {
+        tokens.expires_at = Some(crate::format::rfc3339(expiry));
+    }
+
+    let bytes = serde_json::to_vec_pretty(&latest).map_err(|_| {
+        AppError::Credentials("Could not serialize refreshed Codex credentials".into())
+    })?;
+    atomic_write(path, &bytes)?;
+    Ok(latest)
 }
 
 impl Tokens {
-    /// Compute the Unix-seconds expiry from the embedded id_token. Returns
-    /// 0 (forcing immediate refresh) when the token isn't parseable.
+    /// Compute the Unix-seconds expiry from the explicit OAuth expiry or the ID token.
     pub fn expires_at_secs(&self) -> i64 {
-        parse_jwt_exp(&self.id_token).unwrap_or(0)
+        self.expires_at
+            .as_deref()
+            .and_then(|value| value.parse::<Timestamp>().ok())
+            .map(|expiry| expiry.as_second())
+            .or_else(|| parse_jwt_exp(&self.id_token))
+            .unwrap_or(0)
     }
 
     /// Plan tier from the id_token's nested claim
@@ -139,6 +197,8 @@ mod tests {
         let f = write_auth(&body);
         let auth = read_from(f.path()).unwrap();
         assert_eq!(auth.tokens.access_token, "AT");
+        assert_eq!(format!("{auth:?}"), "AuthFile { .. }");
+        assert_eq!(format!("{:?}", auth.tokens), "Tokens { .. }");
         assert_eq!(auth.tokens.account_id.as_deref(), Some("acc"));
         assert_eq!(auth.tokens.expires_at_secs(), 1234567890);
     }
@@ -171,27 +231,60 @@ mod tests {
 
     #[test]
     fn malformed_file_returns_credentials_error() {
-        let f = write_auth("not json");
+        let f = write_auth(r#"{"tokens":"mock-secret-in-malformed-creds"}"#);
         let err = read_from(f.path()).unwrap_err();
         assert!(matches!(err, AppError::Credentials(_)));
+        assert!(!format!("{err:?}").contains("mock-secret-in-malformed-creds"));
+    }
+
+    const ORIGINAL: &str = r#"{"tokens":{"access_token":"old","refresh_token":"old-rt","id_token":"old-id","account_id":"account"}}"#;
+
+    fn refresh_response() -> RefreshResponse {
+        RefreshResponse {
+            access_token: "new".into(),
+            refresh_token: None,
+            id_token: None,
+            expires_in: Some(3600),
+        }
     }
 
     #[test]
-    fn write_back_preserves_unknown_fields() {
-        let jwt = fake_jwt(serde_json::json!({"exp": 1234567890}));
-        let body = format!(
-            r#"{{"tokens":{{"access_token":"AT","refresh_token":"RT","id_token":"{jwt}"}},
-                "some_other_field":"keep-me"}}"#
-        );
-        let (_dir, path) = write_auth_closed(&body);
-        let mut auth = read_from(&path).unwrap();
-        auth.tokens.access_token = "NEW".into();
-        write_back(&path, &auth).unwrap();
+    fn write_back_preserves_latest_fields_and_uses_refresh_expiry_without_id_token() {
+        let (_dir, path) = write_auth_closed(ORIGINAL);
+        let original = read_from(&path).unwrap();
+        let mut latest: serde_json::Value = serde_json::from_str(ORIGINAL).unwrap();
+        latest["new_field"] = "keep".into();
+        latest["tokens"]["new_token_field"] = "also keep".into();
+        std::fs::write(&path, latest.to_string()).unwrap();
 
-        let v: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(v["some_other_field"], "keep-me");
-        assert_eq!(v["tokens"]["access_token"], "NEW");
+        let now = Timestamp::from_second(1_000_000).unwrap();
+        write_back(&path, &original, refresh_response(), now).unwrap();
+        let updated = read_from(&path).unwrap();
+        assert_eq!(updated.extra["new_field"], "keep");
+        assert_eq!(updated.tokens.extra["new_token_field"], "also keep");
+        assert_eq!(updated.tokens.access_token, "new");
+        assert_eq!(updated.tokens.refresh_token, "old-rt");
+        assert_eq!(updated.tokens.id_token, "old-id");
+        assert_eq!(updated.tokens.expires_at_secs(), now.as_second() + 3600);
+    }
+
+    #[test]
+    fn write_back_rejects_account_switch_and_logout() {
+        let (_dir, path) = write_auth_closed(ORIGINAL);
+        let original = read_from(&path).unwrap();
+        let now = Timestamp::from_second(1_000_000).unwrap();
+        let changed = ORIGINAL.replace(r#""account""#, r#""other-account""#);
+        std::fs::write(&path, &changed).unwrap();
+
+        assert!(matches!(
+            write_back(&path, &original, refresh_response(), now),
+            Err(AppError::Credentials(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(write_back(&path, &original, refresh_response(), now).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

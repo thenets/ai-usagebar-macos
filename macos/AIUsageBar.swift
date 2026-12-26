@@ -1,7 +1,7 @@
 // AIUsageBar — native SwiftUI menu bar app for ai-usagebar.
 //
 // A macOS-native counterpart to the GNOME Shell extension and Waybar widget.
-// It shows the 5-hour (session), weekly, optional model-specific, and optional
+// It shows weekly, optional model-specific, and optional
 // extra-usage ($) windows in the menu bar with a native dropdown built from
 // SwiftUI `Gauge`s — not Unicode text bars. Data still comes from the Rust
 // `ai-usagebar` binary (same vendor/OAuth/Keychain logic), so this file is a
@@ -17,6 +17,7 @@
 
 import SwiftUI
 import AppKit
+import Darwin
 import ServiceManagement
 
 // ─── Settings (persisted in UserDefaults; edit in Preferences) ───────────
@@ -25,10 +26,10 @@ let DEF = UserDefaults.standard
 let SETTINGS_DEFAULTS: [String: Any] = [
     "vendor": "anthropic",
     "interval": 30.0,
-    "showSession": true,
     "showWeekly": true,
     "showSonnet": true,
     "showModelQuotas": true,
+    "showBreakdown": true,
     "showExtra": false,
     "colorLow": "#98c379",
     "colorMid": "#e5c07b",
@@ -37,7 +38,12 @@ let SETTINGS_DEFAULTS: [String: Any] = [
     "binaryPath": "",
 ]
 
-var INTERVAL: Double { let v = DEF.double(forKey: "interval"); return v > 0 ? v : 30 }
+let intervalRange = 5.0...3600.0
+
+func refreshInterval(_ value: Double) -> Double {
+    guard value.isFinite, value > 0 else { return 30 }
+    return min(max(value, intervalRange.lowerBound), intervalRange.upperBound)
+}
 
 // ─── Color helpers ───────────────────────────────────────────────────────
 func nsHexColor(_ hex: String) -> NSColor {
@@ -66,12 +72,12 @@ struct Window: Equatable { let pct: Int; let reset: String }
 struct Snapshot: Equatable {
     let vendor: String
     let plan: String
-    let session: Window
     let weekly: Window
     let monthly: Window?
     let sonnet: Window?
     let fable: Window?
     let modelQuotas: [ModelQuota]
+    let weeklyBreakdown: [Share]
     let extra: Extra?
     let codeReview: Window?
     let creditBalance: String?
@@ -81,6 +87,15 @@ struct Snapshot: Equatable {
         let window: Window
     }
     struct Extra: Equatable { let pct: Int; let spent: String; let limit: String }
+    /// One product's slice of the weekly window (Claude Code, Claude Duet, …).
+    struct Share: Equatable, Identifiable {
+        var id: String { key }
+        let key: String
+        let name: String
+        let sharePct: Int
+        let limitPct: Int
+    }
+
 }
 
 func vendorDisplayName(_ vendor: String) -> String {
@@ -114,13 +129,7 @@ func countdown(_ iso: String?) -> String {
     return "\(minutes)m"
 }
 
-func parseJSON(_ text: String) -> Snapshot? {
-    guard let data = text.data(using: .utf8),
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let snap = obj["snapshot"] as? [String: Any] else { return nil }
-
-    let vendor = obj["vendor"] as? String ?? "unknown"
-
+private func parseSnapshot(_ snap: [String: Any], vendor: String) -> Snapshot? {
     func int(_ value: Any?) -> Int? {
         if let i = value as? Int { return i }
         if let n = value as? NSNumber { return n.intValue }
@@ -133,14 +142,22 @@ func parseJSON(_ text: String) -> Snapshot? {
                       reset: countdown(dict["resets_at"] as? String))
     }
 
-    guard let session = window(snap["session"] as? [String: Any]),
-          let weekly = window(snap["weekly"] as? [String: Any]) else { return nil }
+    guard let weekly = window(snap["weekly"] as? [String: Any]) else { return nil }
 
     let modelQuotas = (snap["model_quotas"] as? [[String: Any]] ?? []).compactMap { quota -> Snapshot.ModelQuota? in
         guard let name = quota["name"] as? String,
               !name.trimmingCharacters(in: .whitespaces).isEmpty,
               let w = window(quota["window"] as? [String: Any]) else { return nil }
         return Snapshot.ModelQuota(name: name, window: w)
+    }
+
+    let weeklyBreakdown = (snap["weekly_breakdown"] as? [[String: Any]] ?? []).compactMap { row -> Snapshot.Share? in
+        guard let name = row["name"] as? String,
+              !name.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        return Snapshot.Share(key: row["key"] as? String ?? name,
+                              name: name,
+                              sharePct: int(row["share_pct"]) ?? 0,
+                              limitPct: int(row["limit_pct"]) ?? 0)
     }
 
     let extraDict = snap["extra"] as? [String: Any]
@@ -157,54 +174,275 @@ func parseJSON(_ text: String) -> Snapshot? {
 
     return Snapshot(vendor: vendor,
                     plan: snap["plan"] as? String ?? "",
-                    session: session,
                     weekly: weekly,
                     monthly: window(snap["monthly"] as? [String: Any]),
                     sonnet: window(snap["sonnet"] as? [String: Any]),
                     fable: window(snap["fable"] as? [String: Any]),
                     modelQuotas: modelQuotas,
+                    weeklyBreakdown: weeklyBreakdown,
                     extra: extra,
                     codeReview: window(snap["code_review"] as? [String: Any]),
                     creditBalance: creditBalanceCleaned)
 }
 
+enum EngineReading: Equatable {
+    case snapshot(Snapshot, staleAge: Int?)
+    case unavailable(String)
+
+    private static let staleLifetime = 120
+
+    private struct Metadata: Decodable {
+        struct Failure: Decodable { let status: Int }
+
+        let vendor: String?
+        let stale: Bool?
+        let cacheAgeSeconds: Int?
+        let sessionVerified: Bool?
+        let clearSnapshot: Bool?
+        let lastError: Failure?
+        let text: String?
+    }
+
+    static func decode(_ data: Data, vendor: String) -> Self {
+        let unavailable = Self.unavailable("\(vendorDisplayName(vendor)) usage is unavailable.")
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let metadata = try? decoder.decode(Metadata.self, from: data) else {
+            return unavailable
+        }
+        guard metadata.clearSnapshot != true else { return unavailable }
+        guard let document = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return unavailable
+        }
+        guard let payload = document["snapshot"] as? [String: Any] else {
+            if document["snapshot"] == nil, let text = metadata.text, !text.isEmpty {
+                return .unavailable(stripMarkup(text))
+            }
+            return unavailable
+        }
+        guard metadata.vendor == vendor,
+              metadata.sessionVerified != false,
+              let stale = metadata.stale,
+              let snapshot = parseSnapshot(payload, vendor: vendor) else { return unavailable }
+        if let status = metadata.lastError?.status,
+           status != 429, status != 408, !(500...599).contains(status) {
+            return unavailable
+        }
+        if stale {
+            guard metadata.sessionVerified == true,
+                  let age = metadata.cacheAgeSeconds, (0..<staleLifetime).contains(age) else {
+                return unavailable
+            }
+            return .snapshot(snapshot, staleAge: age)
+        }
+        return .snapshot(snapshot, staleAge: nil)
+    }
+
+    func validFor(refreshInterval: Double) -> Duration {
+        switch self {
+        case .snapshot(_, let staleAge?):
+            return .seconds(Self.staleLifetime - staleAge)
+        case .snapshot:
+            return .seconds(refreshInterval + Double(engineTimeout))
+        case .unavailable:
+            return .zero
+        }
+    }
+}
+
 // ─── Binary / subprocess helpers ─────────────────────────────────────────
-func resolveBinary(_ name: String) -> String? {
-    let fm = FileManager.default
-    if name == "ai-usagebar" {
-        let configured = DEF.string(forKey: "binaryPath") ?? ""
-        if !configured.isEmpty, fm.isExecutableFile(atPath: configured) { return configured }
+private func hasProtectedACL(at path: String) -> Bool {
+    guard let acl = acl_get_link_np(path, ACL_TYPE_EXTENDED) else {
+        return errno == ENOENT || errno == ENOTSUP
     }
-    let home = NSHomeDirectory()
-    for c in ["\(home)/.cargo/bin/\(name)", "/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)"]
-    where fm.isExecutableFile(atPath: c) {
-        return c
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    let mutationPermissions = [
+        ACL_WRITE_DATA, ACL_APPEND_DATA, ACL_DELETE, ACL_DELETE_CHILD,
+        ACL_WRITE_ATTRIBUTES, ACL_WRITE_EXTATTRIBUTES, ACL_WRITE_SECURITY, ACL_CHANGE_OWNER,
+    ]
+    var index = Int32(ACL_FIRST_ENTRY.rawValue)
+    var entry: acl_entry_t?
+    while acl_get_entry(acl, index, &entry) == 0 {
+        index = ACL_NEXT_ENTRY.rawValue
+        var tag = ACL_UNDEFINED_TAG
+        guard acl_get_tag_type(entry, &tag) == 0 else { return false }
+        if tag != ACL_EXTENDED_ALLOW { continue }
+        var permissions: acl_permset_t?
+        guard acl_get_permset(entry, &permissions) == 0 else { return false }
+        if mutationPermissions.contains(where: { acl_get_perm_np(permissions, $0) != 0 }) {
+            return false
+        }
     }
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/which")
-    p.arguments = [name]
-    let pipe = Pipe()
-    p.standardOutput = pipe
-    p.standardError = FileHandle.nullDevice
-    do {
-        try p.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        let path = String(data: data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !path.isEmpty && fm.isExecutableFile(atPath: path) { return path }
-    } catch {}
+    // Darwin reports EINVAL when the last entry has already been returned.
+    return errno == EINVAL
+}
+
+// Resolve links one component at a time so a trusted-looking entry point cannot
+// select an executable through someone else's writable directory.
+func trustedExecutable(at path: String, userID: uid_t = geteuid()) -> String? {
+    guard path.hasPrefix("/"),
+          path.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+
+    var remaining = Array(path.split(separator: "/").reversed().map(String.init))
+    var resolved: [String] = []
+    var links = 0
+
+    while let component = remaining.popLast() {
+        if component == "." { continue }
+        if component == ".." {
+            if !resolved.isEmpty { resolved.removeLast() }
+            continue
+        }
+
+        let candidate = "/" + (resolved + [component]).joined(separator: "/")
+        var info = stat()
+        guard lstat(candidate, &info) == 0,
+              info.st_uid == 0 || info.st_uid == userID,
+              hasProtectedACL(at: candidate) else { return nil }
+
+        switch info.st_mode & S_IFMT {
+        case S_IFLNK:
+            links += 1
+            guard links <= 32,
+                  let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate),
+                  destination.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            if destination.hasPrefix("/") { resolved.removeAll() }
+            remaining.append(contentsOf: destination.split(separator: "/").reversed().map(String.init))
+        case S_IFDIR:
+            guard info.st_mode & 0o022 == 0 else { return nil }
+            resolved.append(component)
+        case S_IFREG:
+            guard remaining.isEmpty, info.st_mode & 0o6022 == 0,
+                  access(candidate, X_OK) == 0 else { return nil }
+            return candidate
+        default:
+            return nil
+        }
+    }
     return nil
 }
 
-// Run a command in Terminal.app (used for the TUI).
+func resolveBinary(_ name: String, configuredPath: String = "") -> String? {
+    if !configuredPath.isEmpty {
+        return trustedExecutable(at: configuredPath)
+    }
+    let home = NSHomeDirectory()
+    for path in ["\(home)/.cargo/bin/\(name)", "/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)"] {
+        if let executable = trustedExecutable(at: path) { return executable }
+    }
+    return nil
+}
+
+struct UsageEngine: Equatable {
+    let executable: String
+    private let device: dev_t
+    private let inode: ino_t
+    private let modified: TimeSpec
+    private let changed: TimeSpec
+
+    private struct TimeSpec: Equatable {
+        let seconds: Int
+        let nanoseconds: Int
+
+        init(_ time: timespec) {
+            seconds = time.tv_sec
+            nanoseconds = time.tv_nsec
+        }
+    }
+
+    init?(configuredPath: String) {
+        guard let executable = resolveBinary("ai-usagebar", configuredPath: configuredPath) else {
+            return nil
+        }
+        var info = stat()
+        guard lstat(executable, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        self.executable = executable
+        device = info.st_dev
+        inode = info.st_ino
+        modified = TimeSpec(info.st_mtimespec)
+        changed = TimeSpec(info.st_ctimespec)
+    }
+}
+
+let systemPath = "/usr/bin:/bin:/usr/sbin:/sbin"
+private let engineTimeout = 30
+
+func readEngineOutput(from fd: Int32, before deadline: DispatchTime, limit: Int) -> Data? {
+    var output = Data()
+    var chunk = [UInt8](repeating: 0, count: 8192)
+    var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+
+    while true {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now < deadline.uptimeNanoseconds else { return nil }
+        let remaining = deadline.uptimeNanoseconds - now
+        let timeout = Int32(clamping: (remaining - 1) / 1_000_000 + 1)
+        let ready = poll(&descriptor, 1, timeout)
+        if ready == -1 && errno == EINTR { continue }
+        guard ready > 0 else { return nil }
+
+        let count = read(fd, &chunk, chunk.count)
+        if count == -1 && errno == EINTR { continue }
+        if count == 0 { return output }
+        guard count > 0, count <= limit - output.count else { return nil }
+        output.append(contentsOf: chunk.prefix(count))
+    }
+}
+
+private func readUsage(from executable: String, vendor: String) -> EngineReading {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = ["--vendor", vendor, "--json"]
+    var environment = ProcessInfo.processInfo.environment
+    environment["PATH"] = systemPath
+    process.environment = environment
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    let exited = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in exited.signal() }
+    let deadline = DispatchTime.now() + .seconds(engineTimeout)
+    do {
+        try process.run()
+    } catch {
+        return .unavailable("Failed to run ai-usagebar for \(vendorDisplayName(vendor)).")
+    }
+    guard let data = readEngineOutput(from: pipe.fileHandleForReading.fileDescriptor,
+                                      before: deadline, limit: 1_048_576),
+          exited.wait(timeout: deadline) == .success else {
+        if process.isRunning { process.terminate() }
+        return .unavailable("ai-usagebar exceeded its time or output limit for \(vendorDisplayName(vendor)).")
+    }
+    guard process.terminationStatus == 0, process.terminationReason == .exit else {
+        return .unavailable("ai-usagebar exited unexpectedly for \(vendorDisplayName(vendor)).")
+    }
+    return EngineReading.decode(data, vendor: vendor)
+}
+
+// Pass the path as script data and quote it for Terminal's command shell.
+func tuiScriptArguments(for executable: String) -> [String] {
+    [
+        "-e", "on run argv",
+        "-e", "set commandText to \"/usr/bin/env PATH=/usr/bin:/bin:/usr/sbin:/sbin \" & quoted form of (item 1 of argv)",
+        "-e", "tell application \"Terminal\"",
+        "-e", "do script commandText",
+        "-e", "activate",
+        "-e", "end tell",
+        "-e", "end run",
+        executable,
+    ]
+}
+
 func openTuiInTerminal() {
-    let tui = resolveBinary("ai-usagebar-tui") ?? "ai-usagebar-tui"
+    guard let tui = resolveBinary("ai-usagebar-tui") else {
+        NSSound.beep()
+        return
+    }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-    p.arguments = ["-e", "tell application \"Terminal\" to do script \"\(tui)\"",
-                   "-e", "tell application \"Terminal\" to activate"]
-    try? p.run()
+    p.arguments = tuiScriptArguments(for: tui)
+    do { try p.run() }
+    catch { NSSound.beep() }
 }
 
 // Native "Open at Login" via ServiceManagement (macOS 13+). Only works when
@@ -234,18 +472,55 @@ func openSettingsWindow() {
     }
 }
 
+// Keep each vendor independent. An unsuccessful poll must never implicitly
+// carry forward a previous snapshot, even if another vendor succeeds.
+struct UsageReadings {
+    private(set) var snapshots: [String: Snapshot] = [:]
+    private(set) var failures: [String: String] = [:]
+    private var expirations: [String: ContinuousClock.Instant] = [:]
+
+    var nextExpiry: ContinuousClock.Instant? { expirations.values.min() }
+
+    mutating func apply(_ reading: EngineReading, vendor: String,
+                        receivedAt: ContinuousClock.Instant, interval: Double) {
+        switch reading {
+        case .snapshot(let snapshot, _):
+            snapshots[vendor] = snapshot
+            failures.removeValue(forKey: vendor)
+            expirations[vendor] = receivedAt + reading.validFor(refreshInterval: interval)
+        case .unavailable(let message):
+            snapshots.removeValue(forKey: vendor)
+            expirations.removeValue(forKey: vendor)
+            failures[vendor] = message
+        }
+    }
+
+    mutating func expire(at now: ContinuousClock.Instant) {
+        for (vendor, expiry) in expirations where expiry <= now {
+            snapshots.removeValue(forKey: vendor)
+            failures[vendor] = "\(vendorDisplayName(vendor)) usage has expired."
+            expirations.removeValue(forKey: vendor)
+        }
+    }
+}
+
 // ─── Observable usage model ──────────────────────────────────────────────
 @MainActor
 final class UsageModel: ObservableObject {
     static let shared = UsageModel()
 
-    @Published var snapshots: [String: Snapshot] = [:]
-    @Published var errorText: String?
-    @Published var loading = false
+    @Published private var readings = UsageReadings()
+    var snapshots: [String: Snapshot] { readings.snapshots }
+    @Published private(set) var errorText: String?
 
     private var timer: Timer?
     private var started = false
-    private let vendors = ["anthropic", "openai", "opencode"]
+    private var binaryPath: String?
+    private var engine: UsageEngine?
+    private var engineGeneration = UUID()
+    private var pending = 0
+    private var expirationTask: Task<Void, Never>?
+    private let vendors = ["anthropic", "openai"]
 
     func start() {
         guard !started else { return }
@@ -256,77 +531,86 @@ final class UsageModel: ObservableObject {
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.restartTimer()
-                self?.refresh()
+                guard let self else { return }
+                let interval = refreshInterval(DEF.double(forKey: "interval"))
+                if self.timer?.timeInterval != interval {
+                    self.restartTimer()
+                    self.refresh()
+                    return
+                }
+                let path = DEF.string(forKey: "binaryPath") ?? ""
+                if self.binaryPath != path { self.refresh() }
             }
         }
     }
 
     func restartTimer() {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: INTERVAL, repeats: true) { [weak self] _ in
+        self.timer?.invalidate()
+        let timer = Timer(timeInterval: refreshInterval(DEF.double(forKey: "interval")), repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     func refresh() {
-        guard let bin = resolveBinary("ai-usagebar") else {
-            setError("ai-usagebar not found (PATH / ~/.cargo/bin / Homebrew)")
+        updateEngine()
+        guard let engine else {
+            errorText = "No trusted ai-usagebar executable found. Check the binary path in Settings."
             return
         }
-        loading = snapshots.isEmpty
+        guard pending == 0 else { return }
+        pending = vendors.count
+        if snapshots.isEmpty { errorText = nil }
+        let generation = engineGeneration
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            var results: [String: Snapshot] = [:]
-            var lastError: String?
-
-            for vendor in self?.vendors ?? [] {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: bin)
-                p.arguments = ["--vendor", vendor, "--json"]
-                let pipe = Pipe()
-                p.standardOutput = pipe
-                p.standardError = FileHandle.nullDevice
-                var out = ""
-                do {
-                    try p.run()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    p.waitUntilExit()
-                    out = String(data: data, encoding: .utf8) ?? ""
-                } catch {
-                    lastError = "failed to run ai-usagebar for \(vendor)"
-                    continue
-                }
-                if let snap = parseJSON(out) {
-                    results[vendor] = snap
-                } else {
-                    let text = stripMarkup(out)
-                    if !text.isEmpty { lastError = text }
-                }
-            }
-
-            Task { @MainActor in
-                guard let self else { return }
-                self.loading = false
-                if !results.isEmpty {
-                    // A transient vendor failure must not make its previously
-                    // displayed usage disappear from the menu bar.
-                    self.snapshots.merge(results) { _, latest in latest }
-                    self.errorText = nil
-                } else if self.snapshots.isEmpty {
-                    self.snapshots = [:]
-                    self.errorText = lastError ?? "no data available"
-                } else {
-                    self.errorText = lastError
+        for vendor in vendors {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let reading = readUsage(from: engine.executable, vendor: vendor)
+                let receivedAt = ContinuousClock().now
+                Task { @MainActor in
+                    self?.finish(reading, vendor: vendor, generation: generation, receivedAt: receivedAt)
                 }
             }
         }
     }
 
-    private func setError(_ msg: String) {
-        loading = false
-        snapshots = [:]
-        errorText = msg
+    private func updateEngine() {
+        let path = DEF.string(forKey: "binaryPath") ?? ""
+        let selected = UsageEngine(configuredPath: path)
+        guard path != binaryPath || selected != engine else { return }
+        binaryPath = path
+        engine = selected
+        engineGeneration = UUID()
+        readings = UsageReadings()
+        errorText = nil
+        expirationTask?.cancel()
+    }
+
+    private func finish(_ reading: EngineReading, vendor: String, generation: UUID,
+                        receivedAt: ContinuousClock.Instant) {
+        pending -= 1
+        updateEngine()
+        guard generation == engineGeneration else {
+            if pending == 0 { refresh() }
+            return
+        }
+        let interval = refreshInterval(DEF.double(forKey: "interval"))
+        readings.apply(reading, vendor: vendor, receivedAt: receivedAt, interval: interval)
+        expireSnapshots()
+    }
+
+    private func expireSnapshots() {
+        readings.expire(at: ContinuousClock().now)
+        errorText = snapshots.isEmpty && pending == 0 ? vendors.compactMap { readings.failures[$0] }.last : nil
+
+        expirationTask?.cancel()
+        guard let next = readings.nextExpiry else { return }
+        expirationTask = Task { @MainActor [weak self] in
+            do { try await ContinuousClock().sleep(until: next) }
+            catch { return }
+            self?.expireSnapshots()
+        }
     }
 }
 
@@ -362,8 +646,10 @@ struct MenuBarLabel: View {
     }
 
     private func entry(for vendor: String) -> (vendor: String, pct: Int)? {
-        guard let snapshot = model.snapshots[vendor], snapshot.session.pct >= 2 else { return nil }
-        return (vendor, snapshot.session.pct)
+        guard let snapshot = model.snapshots[vendor] else { return nil }
+        let pct = snapshot.weekly.pct
+        guard pct >= 2 else { return nil }
+        return (vendor, pct)
     }
 
     private var compactStatusImage: NSImage {
@@ -379,7 +665,7 @@ struct MenuBarLabel: View {
         let markGap = CGFloat(3)
         let separator = " · " as NSString
         let separatorSize = separator.size(withAttributes: attributes)
-        let resources = ["anthropic": "ClaudeCodeMark", "openai": "CodexMark", "opencode": "OpenCodeMark"]
+        let resources = ["anthropic": "ClaudeCodeMark", "openai": "CodexMark"]
         let segments = entries.map { entry in
             let text = "\(entry.pct)%" as NSString
             let image = resources[entry.vendor].flatMap {
@@ -446,13 +732,54 @@ struct WindowRow: View {
     }
 }
 
+struct BreakdownSection: View {
+    let rows: [Snapshot.Share]
+    let fable: Window?
+    let tint: (Int) -> Color
+
+    private func bar(_ name: String, pct: Int) -> some View {
+        HStack(spacing: 8) {
+            Text(name)
+                .font(.system(size: 11))
+                .frame(width: 92, alignment: .leading)
+                .lineLimit(1)
+            Gauge(value: Double(min(100, max(0, pct))) / 100.0) { EmptyView() }
+                .gaugeStyle(.accessoryLinearCapacity)
+                .tint(tint(pct))
+            Text("\(pct)%")
+                .font(.system(size: 11).monospacedDigit())
+                .frame(width: 34, alignment: .trailing)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if !rows.isEmpty {
+                Text("This week by product")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(rows) { row in
+                    bar(row.name, pct: row.limitPct)
+                        .help("\(row.name): \(row.sharePct)% of this week's usage, \(row.limitPct)% of the weekly limit")
+                }
+            }
+            // Fable has its own weekly limit and doesn't contribute to the product sum.
+            if let fable {
+                let reset = fable.reset.isEmpty ? "" : " · resets in \(fable.reset)"
+                bar("Fable quota", pct: fable.pct)
+                    .help("\(fable.pct)% of Fable’s weekly limit\(reset)")
+            }
+        }
+    }
+}
+
 // ─── Popover (dropdown) content ──────────────────────────────────────────
 struct UsagePopover: View {
     @ObservedObject var model: UsageModel
-    @AppStorage("showSession") private var showSession = true
     @AppStorage("showWeekly") private var showWeekly = true
     @AppStorage("showSonnet") private var showSonnet = true
     @AppStorage("showModelQuotas") private var showModelQuotas = true
+    @AppStorage("showBreakdown") private var showBreakdown = true
     @AppStorage("showExtra") private var showExtra = false
     @AppStorage("colorLow") private var colorLow = "#98c379"
     @AppStorage("colorMid") private var colorMid = "#e5c07b"
@@ -501,10 +828,6 @@ struct UsagePopover: View {
     @ViewBuilder private func vendorSection(_ s: Snapshot) -> some View {
         Text(vendorDisplayName(s.vendor))
             .font(.headline)
-        if showSession {
-            WindowRow(name: "Session (5h)", pct: s.session.pct,
-                      value: "\(s.session.pct)%", reset: s.session.reset, tint: tint(s.session.pct))
-        }
         if showWeekly {
             WindowRow(name: "Weekly (7d)", pct: s.weekly.pct,
                       value: "\(s.weekly.pct)%", reset: s.weekly.reset, tint: tint(s.weekly.pct))
@@ -518,11 +841,17 @@ struct UsagePopover: View {
                       value: "\(sn.pct)%", reset: sn.reset, tint: tint(sn.pct))
         }
         if showModelQuotas {
-            ForEach(s.modelQuotas) { quota in
+            ForEach(s.modelQuotas.filter { $0.name.lowercased() != "fable" }) { quota in
                 WindowRow(name: "\(quota.name) (7d)", pct: quota.window.pct,
                           value: "\(quota.window.pct)%", reset: quota.window.reset,
                           tint: tint(quota.window.pct))
             }
+        }
+        let minimumProductPct = 2
+        let products = showBreakdown ? s.weeklyBreakdown.filter { $0.limitPct >= minimumProductPct } : []
+        let fable = showModelQuotas ? s.fable.flatMap { $0.pct >= minimumProductPct ? $0 : nil } : nil
+        if !products.isEmpty || fable != nil {
+            BreakdownSection(rows: products, fable: fable, tint: tint)
         }
         if showExtra, let e = s.extra {
             WindowRow(name: "Extra usage", pct: e.pct,
@@ -594,10 +923,10 @@ struct HexColorPicker: View {
 
 struct SettingsView: View {
     @AppStorage("interval") private var interval = 30.0
-    @AppStorage("showSession") private var showSession = true
     @AppStorage("showWeekly") private var showWeekly = true
     @AppStorage("showSonnet") private var showSonnet = true
     @AppStorage("showModelQuotas") private var showModelQuotas = true
+    @AppStorage("showBreakdown") private var showBreakdown = true
     @AppStorage("showExtra") private var showExtra = false
     @AppStorage("colorLow") private var colorLow = "#98c379"
     @AppStorage("colorMid") private var colorMid = "#e5c07b"
@@ -608,10 +937,10 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("Display") {
-                Toggle("Show session (5h)", isOn: $showSession)
                 Toggle("Show weekly (7d)", isOn: $showWeekly)
                 Toggle("Show Sonnet (7d)", isOn: $showSonnet)
                 Toggle("Show model quotas (7d)", isOn: $showModelQuotas)
+                Toggle("Show weekly usage by product", isOn: $showBreakdown)
                 Toggle("Show extra usage ($)", isOn: $showExtra)
             }
             Section("Severity colors") {
@@ -621,11 +950,11 @@ struct SettingsView: View {
                 HexColorPicker(title: "Critical (≥90%)", hex: $colorCritical)
             }
             Section("Data") {
-                Text("Fetching Claude, Codex + OpenCode Go usage")
+                Text("Fetching Claude + Codex usage")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Stepper("Refresh interval: \(Int(interval))s", value: $interval, in: 5...3600, step: 5)
-                TextField("Binary path (empty = auto)", text: $binaryPath)
+                Stepper("Refresh interval: \(Int(refreshInterval(interval)))s", value: $interval, in: intervalRange, step: 5)
+                TextField("Absolute binary path (empty = auto)", text: $binaryPath)
             }
         }
         .formStyle(.grouped)
@@ -641,6 +970,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+#if !SECURITY_TESTS
 @main
 struct AIUsageBarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
@@ -661,3 +991,5 @@ struct AIUsageBarApp: App {
         }
     }
 }
+
+#endif

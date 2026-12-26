@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::format::{placeholders, substitute, updated_at_hm};
 use crate::pacing::PaceSeverity;
@@ -70,7 +70,7 @@ pub fn render(
     snap: &OpenRouterSnapshot,
     theme: &Theme,
     opts: &RenderOpts,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> WaybarOutput {
     let class = Class::from(severity(snap));
     let format = opts
@@ -122,7 +122,7 @@ fn render_tooltip(
     outcome: &VendorOutcome,
     snap: &OpenRouterSnapshot,
     theme: &Theme,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> String {
     let blue = &theme.blue;
     let dim = &theme.dim;
@@ -271,7 +271,7 @@ mod tests {
         let snap = sample_snap();
         let outcome = sample_outcome(snap.clone());
         let theme = Theme::default();
-        let out = render(&outcome, &snap, &theme, &opts(), Utc::now());
+        let out = render(&outcome, &snap, &theme, &opts(), Timestamp::now());
         assert!(out.text.contains("$74.50"));
         assert!(out.text.contains("$1.00"));
     }
@@ -281,7 +281,7 @@ mod tests {
         let snap = sample_snap();
         let outcome = sample_outcome(snap.clone());
         let theme = Theme::default();
-        let out = render(&outcome, &snap, &theme, &opts(), Utc::now());
+        let out = render(&outcome, &snap, &theme, &opts(), Timestamp::now());
         assert!(out.tooltip.contains("Balance"));
         assert!(out.tooltip.contains("$25.50 of $100.00 used"));
         assert!(out.tooltip.contains("paid tier"));
@@ -295,7 +295,7 @@ mod tests {
         snap.is_free_tier = true;
         let outcome = sample_outcome(snap.clone());
         let theme = Theme::default();
-        let out = render(&outcome, &snap, &theme, &opts(), Utc::now());
+        let out = render(&outcome, &snap, &theme, &opts(), Timestamp::now());
         assert!(out.tooltip.contains("free tier"));
     }
 
@@ -305,7 +305,7 @@ mod tests {
         let mut outcome = sample_outcome(snap.clone());
         outcome.stale = true;
         let theme = Theme::default();
-        let out = render(&outcome, &snap, &theme, &opts(), Utc::now());
+        let out = render(&outcome, &snap, &theme, &opts(), Timestamp::now());
         assert!(out.text.contains("⏸"));
     }
 
@@ -316,7 +316,7 @@ mod tests {
         let theme = Theme::default();
         let mut o = opts();
         o.tooltip_format = Some("bal: {or_balance} | mtd: {or_used_month}".into());
-        let out = render(&outcome, &snap, &theme, &o, Utc::now());
+        let out = render(&outcome, &snap, &theme, &o, Timestamp::now());
         assert_eq!(out.tooltip, "bal: $74.50 | mtd: $25.50");
     }
 

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::countdown;
 use crate::format::{placeholders, substitute, updated_at_hm};
@@ -11,7 +11,7 @@ use crate::pacing::{self, PaceSeverity};
 use crate::pango::{self, color_span, escape, severity_color, severity_for};
 use crate::theme::Theme;
 use crate::tooltip::{Line as TooltipLine, render_bordered};
-use crate::usage::{OpenAiSnapshot, OpenAiSource};
+use crate::usage::{OpenAiSnapshot, OpenAiSource, UsageWindow};
 use crate::vendor::{RenderOpts, VendorOutcome};
 use crate::waybar::{Class, WaybarOutput};
 
@@ -22,22 +22,27 @@ pub const DEFAULT_FORMAT: &str = "{oai_session_pct}% · {oai_session_reset}";
 pub fn build_placeholders(
     snap: &OpenAiSnapshot,
     opts: &RenderOpts,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> HashMap<&'static str, String> {
-    let session_p = pacing::calc(
-        snap.session.utilization_pct,
-        snap.session.resets_at,
-        now,
-        snap.session.window_duration,
-        opts.pace_tolerance,
-    );
-    let weekly_p = pacing::calc(
-        snap.weekly.utilization_pct,
-        snap.weekly.resets_at,
-        now,
-        snap.weekly.window_duration,
-        opts.pace_tolerance,
-    );
+    let pct = |window: &Option<UsageWindow>| {
+        window
+            .as_ref()
+            .map_or_else(|| "—".to_owned(), |w| w.utilization_pct.to_string())
+    };
+    let reset = |window: &Option<UsageWindow>| {
+        countdown::format(window.as_ref().and_then(|w| w.resets_at), now)
+    };
+    let pace = |w: &UsageWindow| {
+        pacing::calc(
+            w.utilization_pct,
+            w.resets_at,
+            now,
+            w.window_duration,
+            opts.pace_tolerance,
+        )
+    };
+    let session_p = snap.session.as_ref().map(pace);
+    let weekly_p = snap.weekly.as_ref().map(pace);
     let cr_pct = snap
         .code_review
         .as_ref()
@@ -67,39 +72,57 @@ pub fn build_placeholders(
         // Cross-vendor aliases — same names work across all vendors so a
         // single `--format '{vendor_short} {session_pct}% · {session_reset}'`
         // renders correctly during scroll-cycle.
-        ("session_pct", snap.session.utilization_pct.to_string()),
-        (
-            "session_reset",
-            countdown::format(snap.session.resets_at, now),
-        ),
-        ("weekly_pct", snap.weekly.utilization_pct.to_string()),
-        (
-            "weekly_reset",
-            countdown::format(snap.weekly.resets_at, now),
-        ),
+        ("session_pct", pct(&snap.session)),
+        ("session_reset", reset(&snap.session)),
+        ("weekly_pct", pct(&snap.weekly)),
+        ("weekly_reset", reset(&snap.weekly)),
         ("plan", snap.plan.clone()),
         ("oai_plan", snap.plan.clone()),
-        ("oai_session_pct", snap.session.utilization_pct.to_string()),
+        ("oai_session_pct", pct(&snap.session)),
+        ("oai_session_reset", reset(&snap.session)),
         (
-            "oai_session_reset",
-            countdown::format(snap.session.resets_at, now),
+            "oai_session_elapsed",
+            session_p
+                .as_ref()
+                .map(|p| p.elapsed_pct.to_string())
+                .unwrap_or_default(),
         ),
-        ("oai_session_elapsed", session_p.elapsed_pct.to_string()),
-        ("oai_session_pace", session_p.ratio_pace.glyph().to_string()),
+        (
+            "oai_session_pace",
+            session_p
+                .as_ref()
+                .map(|p| p.ratio_pace.glyph().to_string())
+                .unwrap_or_default(),
+        ),
         (
             "oai_session_pace_indicator",
-            session_p.point_pace.glyph().to_string(),
+            session_p
+                .as_ref()
+                .map(|p| p.point_pace.glyph().to_string())
+                .unwrap_or_default(),
         ),
-        ("oai_weekly_pct", snap.weekly.utilization_pct.to_string()),
+        ("oai_weekly_pct", pct(&snap.weekly)),
+        ("oai_weekly_reset", reset(&snap.weekly)),
         (
-            "oai_weekly_reset",
-            countdown::format(snap.weekly.resets_at, now),
+            "oai_weekly_elapsed",
+            weekly_p
+                .as_ref()
+                .map(|p| p.elapsed_pct.to_string())
+                .unwrap_or_default(),
         ),
-        ("oai_weekly_elapsed", weekly_p.elapsed_pct.to_string()),
-        ("oai_weekly_pace", weekly_p.ratio_pace.glyph().to_string()),
+        (
+            "oai_weekly_pace",
+            weekly_p
+                .as_ref()
+                .map(|p| p.ratio_pace.glyph().to_string())
+                .unwrap_or_default(),
+        ),
         (
             "oai_weekly_pace_indicator",
-            weekly_p.point_pace.glyph().to_string(),
+            weekly_p
+                .as_ref()
+                .map(|p| p.point_pace.glyph().to_string())
+                .unwrap_or_default(),
         ),
         ("oai_code_review_pct", cr_pct.to_string()),
         ("oai_credit_balance", credit_balance),
@@ -109,13 +132,12 @@ pub fn build_placeholders(
 }
 
 pub fn severity(snap: &OpenAiSnapshot) -> PaceSeverity {
-    let mut max = snap
-        .session
-        .utilization_pct
-        .max(snap.weekly.utilization_pct);
-    if let Some(c) = &snap.code_review {
-        max = max.max(c.utilization_pct);
-    }
+    let max = [&snap.session, &snap.weekly, &snap.code_review]
+        .into_iter()
+        .flatten()
+        .map(|w| w.utilization_pct)
+        .max()
+        .unwrap_or(0);
     severity_for(max)
 }
 
@@ -124,16 +146,17 @@ pub fn render(
     snap: &OpenAiSnapshot,
     theme: &Theme,
     opts: &RenderOpts,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> WaybarOutput {
     let class = Class::from(severity(snap));
-    let format = opts
-        .format
-        .clone()
-        .unwrap_or_else(|| DEFAULT_FORMAT.to_string());
+    let format = opts.format.as_deref().unwrap_or(if snap.session.is_none() {
+        "{oai_weekly_pct}% · {oai_weekly_reset}"
+    } else {
+        DEFAULT_FORMAT
+    });
     let values = build_placeholders(snap, opts, now);
 
-    let mut text = substitute(&format, &values);
+    let mut text = substitute(format, &values);
     if outcome.stale {
         text.push_str(" ⏸");
     }
@@ -161,7 +184,7 @@ fn render_tooltip(
     outcome: &VendorOutcome,
     snap: &OpenAiSnapshot,
     theme: &Theme,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> String {
     let blue = &theme.blue;
     let dim = &theme.dim;
@@ -175,9 +198,13 @@ fn render_tooltip(
     lines.push(TooltipLine::Sep);
     lines.push(TooltipLine::Body("".into()));
 
-    push_window(&mut lines, "  󰔟  Codex 5h", &snap.session, theme, now);
-    lines.push(TooltipLine::Body("".into()));
-    push_window(&mut lines, "  󰃰  Codex weekly", &snap.weekly, theme, now);
+    if let Some(session) = &snap.session {
+        push_window(&mut lines, "  󰔟  Codex 5h", session, theme, now);
+        lines.push(TooltipLine::Body("".into()));
+    }
+    if let Some(weekly) = &snap.weekly {
+        push_window(&mut lines, "  󰃰  Codex weekly", weekly, theme, now);
+    }
 
     if let Some(cr) = snap.code_review.as_ref() {
         lines.push(TooltipLine::Body("".into()));
@@ -256,7 +283,7 @@ fn push_window(
     label: &str,
     w: &crate::usage::UsageWindow,
     theme: &Theme,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     let color = severity_color(severity_for(w.utilization_pct), theme);
     let bar = pango::progress_bar(w.utilization_pct, color, theme, None);
@@ -288,22 +315,24 @@ impl From<FetchOutcome> for VendorOutcome {
 
 #[cfg(test)]
 mod tests {
+    use jiff::SignedDuration;
+
     use super::*;
     use crate::usage::{OpenAiSnapshot, OpenAiSource, UsageWindow};
 
     fn sample() -> OpenAiSnapshot {
         OpenAiSnapshot {
             plan: "ChatGPT Plus".into(),
-            session: UsageWindow {
+            session: Some(UsageWindow {
                 utilization_pct: 1,
-                resets_at: Some(Utc::now() + chrono::Duration::hours(5)),
-                window_duration: chrono::Duration::hours(5),
-            },
-            weekly: UsageWindow {
+                resets_at: Some(Timestamp::now() + SignedDuration::from_hours(5)),
+                window_duration: SignedDuration::from_hours(5),
+            }),
+            weekly: Some(UsageWindow {
                 utilization_pct: 0,
-                resets_at: Some(Utc::now() + chrono::Duration::days(7)),
-                window_duration: chrono::Duration::days(7),
-            },
+                resets_at: Some(Timestamp::now() + SignedDuration::from_hours(7 * 24)),
+                window_duration: SignedDuration::from_hours(7 * 24),
+            }),
             code_review: None,
             credits: None,
             source: OpenAiSource::CodexOauth,
@@ -333,14 +362,43 @@ mod tests {
     #[test]
     fn default_format_renders_session() {
         let s = sample();
-        let out = render(&oc(s.clone()), &s, &Theme::default(), &opts(), Utc::now());
+        let out = render(
+            &oc(s.clone()),
+            &s,
+            &Theme::default(),
+            &opts(),
+            Timestamp::now(),
+        );
         assert!(out.text.contains("1%"));
+    }
+
+    #[test]
+    fn weekly_only_uses_weekly_label_and_omits_session() {
+        let mut s = sample();
+        s.session = None;
+        s.weekly.as_mut().unwrap().utilization_pct = 6;
+        let out = render(
+            &oc(s.clone()),
+            &s,
+            &Theme::default(),
+            &opts(),
+            Timestamp::now(),
+        );
+        assert!(out.text.contains("6%"));
+        assert!(out.tooltip.contains("Codex weekly"));
+        assert!(!out.tooltip.contains("Codex 5h"));
     }
 
     #[test]
     fn tooltip_has_both_windows() {
         let s = sample();
-        let out = render(&oc(s.clone()), &s, &Theme::default(), &opts(), Utc::now());
+        let out = render(
+            &oc(s.clone()),
+            &s,
+            &Theme::default(),
+            &opts(),
+            Timestamp::now(),
+        );
         assert!(out.tooltip.contains("Codex 5h"));
         assert!(out.tooltip.contains("Codex weekly"));
         assert!(!out.tooltip.contains("Code review"));
@@ -357,7 +415,13 @@ mod tests {
             approx_local_messages: Some((100, 200)),
             approx_cloud_messages: Some((30, 50)),
         });
-        let out = render(&oc(s.clone()), &s, &Theme::default(), &opts(), Utc::now());
+        let out = render(
+            &oc(s.clone()),
+            &s,
+            &Theme::default(),
+            &opts(),
+            Timestamp::now(),
+        );
         assert!(out.tooltip.contains("Credits"));
         assert!(out.tooltip.contains("$5.00"));
         assert!(out.tooltip.contains("100-200 local messages"));
@@ -368,14 +432,20 @@ mod tests {
     fn unavailable_source_shows_codex_login_hint() {
         let mut s = sample();
         s.source = OpenAiSource::Unavailable;
-        let out = render(&oc(s.clone()), &s, &Theme::default(), &opts(), Utc::now());
+        let out = render(
+            &oc(s.clone()),
+            &s,
+            &Theme::default(),
+            &opts(),
+            Timestamp::now(),
+        );
         assert!(out.tooltip.contains("codex login"));
     }
 
     #[test]
     fn severity_picks_worst_window() {
         let mut s = sample();
-        s.weekly.utilization_pct = 95;
+        s.weekly.as_mut().unwrap().utilization_pct = 95;
         assert_eq!(severity(&s), PaceSeverity::Critical);
     }
 }

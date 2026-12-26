@@ -1,0 +1,50 @@
+# AI Usage Bar security plan
+
+This plan covers the Swift launcher, the Rust usage engine and the release process. Account recovery and device malware investigation are separate from an app update. Treat unexpected account activity as a possible compromise until the provider confirms its origin.
+
+## 1. Protect sign-in credentials
+
+- [x] Read and update Claude’s existing Keychain entry through Security.framework. Keep OAuth credentials out of command arguments, debug output and error messages. A missing custom file must never select the default Keychain entry.
+- [x] Validate refresh responses. Before saving, compare the current store and session with the original, preserve unrelated fields, and stop if the file was deleted or the login changed.
+- [x] Use HTTPS, disable redirects for credential-bearing requests and cap each response at 1 MiB. Identify the requesting app by its own name and version.
+- [x] Store only a status code in error markers. Ignore text left in legacy error markers. Use private temporary files for atomic replacement.
+- [x] Stop on an invalid configuration so a parsing error cannot enable a disabled provider.
+- [x] Leave token refresh to Claude Code and Codex by default. The engine still reads the existing access token for live requests.
+
+Each provider has a separate `allow_token_refresh` setting. Enabling it permits writes to the shared login. A CLI can change the credential store between the final comparison and write because the two programs do not share a lock. Keep the default for read-only access.
+
+## 2. Limit background activity
+
+- [x] Reuse fresh snapshots and display labels before loading credentials. Keep file-backed OAuth profiles and the Claude Keychain cache separate. Reject snapshots older than a changed credential file. Limit stale fallback to seven days.
+- [x] Persist HTTP 429 cooldowns across processes, including when there is no cached data. Respect Retry-After dates and durations within one minute to one hour. Use five minutes if the header is missing or invalid.
+- [x] Limit the menu bar to one polling cycle at a time and publish each provider independently. Bound each vendor process to 30 seconds of waiting and 1 MiB of output.
+- [x] Check the credential source before cache reuse and after OAuth requests. Invalidate snapshots, plan labels and cooldowns when the session changes. Discard cached usage after HTTP 401 or 403.
+- [x] Hide a vendor’s readings on a failed poll or engine change. Limit menu-bar fallback to verified snapshots under two minutes old. Ignore terminal results from superseded configurations.
+
+Sign-out takes effect on the next poll. OAuth checks compare file identity and timestamps or the Keychain entry’s account and date metadata. The engine defers Keychain results from the current second because the dates have one-second precision. These checks detect local changes but cannot detect remote revocation until a live request fails. API-key caches use a SHA-256 digest of the resolved key as a local marker. Treat the marker and cached usage as private.
+
+Signing out or uninstalling the app can leave old cache directories on disk. When retiring an account, remove cached usage and legacy error markers after preserving any evidence needed for an investigation.
+
+## 3. Secure the launcher and builds
+
+- [x] Require an absolute, trusted executable path. Validate ownership, permissions, ACLs and symlink targets. Pass the TUI executable as data to a fixed script.
+- [x] Build and install with Cargo.lock, stage deployment in private directories, verify the app signature, and use a protected, stable path for the optional LaunchAgent.
+- [x] Pin CI actions and the Rust toolchain, use a read-only checkout without stored credentials, and run the launcher regression checks.
+- [x] Review the resolved packages against the [OSV advisory database](https://osv.dev/). The December 2026 scan matched all 343 locked dependency versions to the crates.io index and returned no OSV advisories. All 343 package archives matched the published checksums. The 329 unpacked source trees in the isolated build cache matched those archives across 18,431 files. This check cannot establish that a package is free of malicious code.
+- [x] Replace chrono with Jiff and remove the affected dependency from the lockfile. Test local times, daylight saving changes, countdowns, extreme values and vendor timestamps.
+
+A trusted path or an ad-hoc signature cannot establish who wrote a binary. Use a reviewed local build and avoid granting Keychain access to unfamiliar executables.
+
+## 4. Verify before deployment
+
+Run the following with a clean test environment and no production credentials. The ordinary suite uses synthetic fixtures and loopback servers. Leave the ignored live tests disabled.
+
+```sh
+cargo test --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --release --bins
+```
+
+Run the [Swift security checks](macos/README.md#swift-security-regression-checks) and compile the production Swift target. Before rolling out, use a disposable macOS account to check Keychain access allowed and denied, sign-out during refresh, and opt-in login startup. Confirm that each provider accepts the app's user agent with a test account. Stop on unexpected authentication requests or access to a different account.
+
+If an earlier version may have exposed credentials, replacing it cannot revoke them. Use a trusted device to review account activity, terminate sessions, and rotate affected API keys. Avoid including account identifiers, credentials, full error files or authentication headers in bug reports.

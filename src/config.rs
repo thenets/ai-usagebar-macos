@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, Result};
 use crate::vendor::VendorId;
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub ui: UiConfig,
@@ -35,17 +35,19 @@ pub struct Config {
 /// UI / dispatch preferences. Currently just `primary` — which vendor the
 /// widget shows when `--vendor` is omitted, and which TUI tab is selected
 /// at startup.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct UiConfig {
     /// `None` → fall back to anthropic for backward compatibility.
     pub primary: Option<VendorId>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct AnthropicConfig {
     pub enabled: bool,
+    /// Permit token rotation in the official CLI's shared credential store.
+    pub allow_token_refresh: bool,
     /// Override the credentials file path (defaults to `~/.claude/.credentials.json`).
     pub credentials_path: Option<PathBuf>,
 }
@@ -54,15 +56,18 @@ impl Default for AnthropicConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            allow_token_refresh: false,
             credentials_path: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct OpenAiConfig {
     pub enabled: bool,
+    /// Permit token rotation in the official CLI's shared credential store.
+    pub allow_token_refresh: bool,
     /// Override the Codex auth file path (defaults to `~/.codex/auth.json`).
     pub codex_auth_path: Option<PathBuf>,
     /// Optional admin key env var name for the API-key-only fallback path.
@@ -73,13 +78,14 @@ impl Default for OpenAiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            allow_token_refresh: false,
             codex_auth_path: None,
             admin_key_env: "OPENAI_ADMIN_KEY".to_string(),
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct ZaiConfig {
     pub enabled: bool,
@@ -103,7 +109,7 @@ impl Default for ZaiConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct OpenRouterConfig {
     pub enabled: bool,
@@ -121,7 +127,7 @@ impl Default for OpenRouterConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct DeepseekConfig {
     pub enabled: bool,
@@ -139,7 +145,7 @@ impl Default for DeepseekConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct OpencodeConfig {
     pub enabled: bool,
@@ -161,6 +167,18 @@ impl Default for OpencodeConfig {
         }
     }
 }
+
+// Avoid printing inline keys in error reports and diagnostic snapshots.
+macro_rules! redact_config {
+    ($($ty:ty),+) => {$(
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($ty)).field("enabled", &self.enabled).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+redact_config!(ZaiConfig, OpenRouterConfig, DeepseekConfig, OpencodeConfig);
 
 /// Resolve an API key for a vendor: env var wins, then inline config, then
 /// a clear error naming both fields. Used by Z.AI and OpenRouter vendors.
@@ -200,7 +218,7 @@ impl Config {
 
     pub fn load_from(path: &std::path::Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(s) => Ok(toml::from_str(&s)?),
+            Ok(s) => toml::from_str(&s).map_err(|_| AppError::Toml),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(AppError::io_at(path, e)),
         }
@@ -268,6 +286,14 @@ mod tests {
     }
 
     #[test]
+    fn token_refresh_requires_per_vendor_opt_in() {
+        let old: Config = toml::from_str("[anthropic]\nenabled=true\n[openai]").unwrap();
+        assert!(!old.anthropic.allow_token_refresh && !old.openai.allow_token_refresh);
+        let opt_in: Config = toml::from_str("[openai]\nallow_token_refresh=true").unwrap();
+        assert!(!opt_in.anthropic.allow_token_refresh && opt_in.openai.allow_token_refresh);
+    }
+
+    #[test]
     fn missing_file_uses_defaults() {
         let path = std::path::Path::new("/tmp/does-not-exist-ai-usagebar-test");
         let c = Config::load_from(path).unwrap();
@@ -324,7 +350,17 @@ enabled = false
         assert!(Config::load_from(f.path()).is_err());
     }
 
-    // serial guard for env-var manipulation tests so they don't race
+    #[test]
+    fn config_diagnostics_redact_secrets() {
+        let mut config = Config::default();
+        config.zai.api_key = Some("synthetic-secret".into());
+        assert!(!format!("{config:?}").contains("synthetic-secret"));
+        let file = write_toml("[zai]\napi_key = 'synthetic-secret' bad");
+        let err = Config::load_from(file.path()).unwrap_err();
+        assert!(!format!("{err:?} {err}").contains("synthetic-secret"));
+    }
+
+    // Serialize tests that modify the environment.
     fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
         M.lock().unwrap_or_else(|p| p.into_inner())

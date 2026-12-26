@@ -13,12 +13,16 @@
 
 [anthropic]
 enabled = true
+# Let Claude Code rotate shared tokens. Setting this to true permits credential writes.
+allow_token_refresh = false
 # Path to the Claude CLI OAuth credentials. Leave commented out to use
 # the default ~/.claude/.credentials.json.
 # credentials_path = "/home/you/.claude/.credentials.json"
 
 [openai]
 enabled = true
+# Let Codex rotate shared tokens. Setting this to true permits credential writes.
+allow_token_refresh = false
 # Path to the Codex CLI OAuth credentials. Leave commented out to use
 # the default ~/.codex/auth.json.
 # codex_auth_path = "/home/you/.codex/auth.json"

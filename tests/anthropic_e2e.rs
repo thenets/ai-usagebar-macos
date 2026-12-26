@@ -12,15 +12,19 @@ use std::time::Duration;
 
 use ai_usagebar::anthropic::{self, fetch::Endpoints};
 use ai_usagebar::cache::Cache;
+use ai_usagebar::error::AppError;
 use ai_usagebar::format::updated_at_hm;
 use ai_usagebar::theme::Theme;
 use ai_usagebar::widget::render::{DEFAULT_FORMAT, RenderInput, render_anthropic};
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
 use tempfile::{NamedTempFile, TempDir};
 
 fn write_creds() -> NamedTempFile {
-    // Token expires far in the future → no refresh needed during the test.
-    let expires_ms = chrono::Utc::now().timestamp_millis() + 3_600_000;
+    write_creds_expiring_in(3_600_000)
+}
+
+fn write_creds_expiring_in(offset_ms: i64) -> NamedTempFile {
+    let expires_ms = Timestamp::now().as_millisecond() + offset_ms;
     let body = format!(
         r#"{{"claudeAiOauth":{{
             "accessToken":"AT","refreshToken":"RT",
@@ -49,11 +53,7 @@ fn read_fixture(name: &str) -> String {
     })
 }
 
-fn normalize_updated_time(
-    tooltip: &str,
-    now: chrono::DateTime<Utc>,
-    cache_age: Option<Duration>,
-) -> String {
+fn normalize_updated_time(tooltip: &str, now: Timestamp, cache_age: Option<Duration>) -> String {
     let updated = updated_at_hm(now, cache_age);
     let expected = format!("Updated {updated}");
     assert!(
@@ -92,7 +92,7 @@ async fn full_response_renders_expected_waybar_json() {
     .unwrap();
 
     // Pin "now" to a known value so countdown / pacing are deterministic.
-    let now = Utc.with_ymd_and_hms(2026, 5, 23, 12, 0, 0).unwrap();
+    let now = "2026-05-23T12:00:00Z".parse::<Timestamp>().unwrap();
     let theme = Theme::default(); // One Dark — stable across machines
     let format = DEFAULT_FORMAT.to_string();
     let input = RenderInput {
@@ -142,7 +142,7 @@ async fn no_sonnet_no_extra_renders_minimal_tooltip() {
     )
     .await
     .unwrap();
-    let now = Utc.with_ymd_and_hms(2026, 5, 23, 12, 0, 0).unwrap();
+    let now = "2026-05-23T12:00:00Z".parse::<Timestamp>().unwrap();
     let theme = Theme::default();
     let format = DEFAULT_FORMAT.to_string();
     let input = RenderInput {
@@ -168,7 +168,7 @@ async fn no_sonnet_no_extra_renders_minimal_tooltip() {
 #[tokio::test]
 async fn http_429_falls_back_to_stale_cache_with_pause_indicator() {
     let mut server = mockito::Server::new_async().await;
-    server
+    let limited = server
         .mock("GET", "/api/oauth/usage")
         .with_status(429)
         .with_body(r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#)
@@ -199,7 +199,7 @@ async fn http_429_falls_back_to_stale_cache_with_pause_indicator() {
     assert!(outcome.stale);
     assert_eq!(outcome.last_error.as_ref().map(|(c, _)| *c), Some(429));
 
-    let now = Utc.with_ymd_and_hms(2026, 5, 23, 12, 0, 0).unwrap();
+    let now = "2026-05-23T12:00:00Z".parse::<Timestamp>().unwrap();
     let theme = Theme::default();
     let format = DEFAULT_FORMAT.to_string();
     let input = RenderInput {
@@ -216,5 +216,159 @@ async fn http_429_falls_back_to_stale_cache_with_pause_indicator() {
     let out = render_anthropic(&input);
     assert!(out.text.contains("⏸"));
     assert!(out.tooltip.contains("HTTP 429"));
-    assert!(out.tooltip.contains("slow down"));
+    assert!(out.tooltip.contains("Rate limited"));
+    assert!(!out.tooltip.contains("slow down"));
+
+    std::fs::write(creds.path(), "invalid credentials").unwrap();
+    let cached = anthropic::fetch_snapshot(
+        &client,
+        creds.path(),
+        &cache_in(&td),
+        &endpoints,
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    assert!(cached.stale);
+    assert_eq!(cached.snapshot.plan, outcome.snapshot.plan);
+    assert_eq!(cached.last_error, outcome.last_error);
+    limited.assert_async().await;
+}
+
+#[tokio::test]
+async fn expired_credentials_are_read_only_by_default() {
+    let mut server = mockito::Server::new_async().await;
+    let refresh = server
+        .mock("POST", "/v1/oauth/token")
+        .expect(0)
+        .create_async()
+        .await;
+    let usage = server
+        .mock("GET", "/api/oauth/usage")
+        .match_header("authorization", "Bearer AT")
+        .with_body(read_fixture("anthropic_usage_minimal.json"))
+        .expect(1)
+        .create_async()
+        .await;
+    let endpoints = Endpoints {
+        usage: format!("{}/api/oauth/usage", server.url()),
+        token: format!("{}/v1/oauth/token", server.url()),
+    };
+    let td = TempDir::new().unwrap();
+    let creds = write_creds_expiring_in(-3_600_000);
+    let before = std::fs::read(creds.path()).unwrap();
+    let outcome = anthropic::fetch_snapshot(
+        &reqwest::Client::new(),
+        creds.path(),
+        &cache_in(&td),
+        &endpoints,
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+
+    assert!(!outcome.stale);
+    assert_eq!(std::fs::read(creds.path()).unwrap(), before);
+    refresh.assert_async().await;
+    usage.assert_async().await;
+}
+
+#[tokio::test]
+async fn authorization_failure_discards_cached_usage() {
+    for status in [401, 403] {
+        let mut server = mockito::Server::new_async().await;
+        let rejected = server
+            .mock("GET", "/api/oauth/usage")
+            .with_status(status)
+            .expect(1)
+            .create_async()
+            .await;
+        let endpoints = Endpoints {
+            usage: format!("{}/api/oauth/usage", server.url()),
+            token: format!("{}/v1/oauth/token", server.url()),
+        };
+        let td = TempDir::new().unwrap();
+        let cache = cache_in(&td);
+        cache
+            .write_payload(read_fixture("anthropic_usage_full.json").as_bytes())
+            .unwrap();
+        let creds = write_creds();
+        let result = anthropic::fetch_snapshot(
+            &reqwest::Client::new(),
+            creds.path(),
+            &cache,
+            &endpoints,
+            Duration::ZERO,
+        )
+        .await;
+
+        assert!(result.is_err(), "HTTP {status} returned stale usage");
+        assert!(!cache.payload_path().try_exists().unwrap());
+        rejected.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_blocks_cold_cache_retries_on_usage_and_token_endpoints() {
+    for (offset_ms, method, route) in [
+        (3_600_000, "GET", "/api/oauth/usage"),
+        (-3_600_000, "POST", "/v1/oauth/token"),
+    ] {
+        let mut server = mockito::Server::new_async().await;
+        let limited = server
+            .mock(method, route)
+            .with_status(429)
+            .with_header("retry-after", "600")
+            .with_body("synthetic upstream private text")
+            .expect(1)
+            .create_async()
+            .await;
+        let endpoints = Endpoints {
+            usage: format!("{}/api/oauth/usage", server.url()),
+            token: format!("{}/v1/oauth/token", server.url()),
+        };
+        let td = TempDir::new().unwrap();
+        let cache = cache_in(&td);
+        let creds = write_creds_expiring_in(offset_ms);
+        let client = reqwest::Client::new();
+
+        let error = anthropic::fetch::fetch_snapshot_with_policy(
+            &client,
+            creds.path(),
+            &cache,
+            &endpoints,
+            Duration::ZERO,
+            method == "POST",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AppError::RateLimited { retry_after: Some(delay) }
+                if delay == Duration::from_secs(600)
+        ));
+
+        // A newly constructed Cache and now-invalid credentials model the next
+        // process. A credential lookup or HTTP request would fail this test.
+        std::fs::write(creds.path(), "invalid credentials").unwrap();
+        let error = anthropic::fetch_snapshot(
+            &client,
+            creds.path(),
+            &cache_in(&td),
+            &endpoints,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AppError::RateLimited { retry_after: Some(delay) }
+                if delay > Duration::from_secs(590) && delay <= Duration::from_secs(600)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(cache.last_error_path()).unwrap(),
+            "429"
+        );
+        limited.assert_async().await;
+    }
 }

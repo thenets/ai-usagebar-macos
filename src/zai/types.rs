@@ -29,6 +29,7 @@
 //! monthly MCP tool ceiling. When the shape drifts the smoke test will catch
 //! it and we can update this mapping.
 
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 
 use crate::usage::{UsageWindow, ZaiSnapshot};
@@ -85,15 +86,15 @@ impl Envelope {
         let mut tokens_iter = data.limits.iter().filter(|l| l.kind == "TOKENS_LIMIT");
         let session = tokens_iter
             .next()
-            .map(|l| to_window(l, chrono::Duration::hours(5)));
+            .map(|l| to_window(l, SignedDuration::from_hours(5)));
         let weekly = tokens_iter
             .next()
-            .map(|l| to_window(l, chrono::Duration::days(7)));
+            .map(|l| to_window(l, SignedDuration::from_hours(7 * 24)));
         let mcp = data
             .limits
             .iter()
             .find(|l| l.kind == "TIME_LIMIT")
-            .map(|l| to_window(l, chrono::Duration::days(30)));
+            .map(|l| to_window(l, SignedDuration::from_hours(30 * 24)));
 
         // Prefer the response's `level` field, then any config-provided tier.
         let level = if !data.level.is_empty() {
@@ -112,11 +113,12 @@ impl Envelope {
     }
 }
 
-fn to_window(l: &LimitEntry, dur: chrono::Duration) -> UsageWindow {
+fn to_window(l: &LimitEntry, dur: SignedDuration) -> UsageWindow {
     let utilization_pct = l.percentage.round().clamp(0.0, 100.0) as i32;
     let resets_at = l
         .next_reset_time
-        .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis);
+        .filter(|&millis| millis != 0)
+        .and_then(|millis| Timestamp::from_millisecond(millis).ok());
     UsageWindow {
         utilization_pct,
         resets_at,
@@ -162,7 +164,8 @@ mod tests {
         assert!(snap.weekly.is_some());
         assert!(snap.mcp.is_some());
         assert_eq!(snap.session.as_ref().unwrap().utilization_pct, 0);
-        assert!(snap.weekly.as_ref().unwrap().resets_at.is_some());
+        let reset = snap.weekly.unwrap().resets_at.unwrap();
+        assert_eq!(reset.as_millisecond(), 1779792169974);
     }
 
     #[test]
@@ -214,12 +217,16 @@ mod tests {
     }
 
     #[test]
-    fn reset_time_zero_or_null_becomes_none() {
+    fn reset_time_zero_null_or_out_of_range_becomes_none() {
         let body = r#"{"data":{"limits":[
-            {"type":"TOKENS_LIMIT","percentage":0,"nextResetTime":null}
+            {"type":"TOKENS_LIMIT","percentage":0,"nextResetTime":null},
+            {"type":"TOKENS_LIMIT","percentage":0,"nextResetTime":0},
+            {"type":"TIME_LIMIT","percentage":0,"nextResetTime":9223372036854775807}
         ]},"success":true}"#;
         let env: Envelope = serde_json::from_str(body).unwrap();
         let snap = env.into_snapshot(None);
-        assert!(snap.session.as_ref().unwrap().resets_at.is_none());
+        assert!(snap.session.unwrap().resets_at.is_none());
+        assert!(snap.weekly.unwrap().resets_at.is_none());
+        assert!(snap.mcp.unwrap().resets_at.is_none());
     }
 }

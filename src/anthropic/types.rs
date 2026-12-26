@@ -5,9 +5,10 @@
 //! lossy `serde(default)` approach matches claudebar's jq pattern of
 //! `.field // empty`.
 
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::usage::{AnthropicSnapshot, Cents, ExtraUsage, ModelQuota, UsageWindow};
+use crate::usage::{AnthropicSnapshot, Cents, ExtraUsage, ModelQuota, UsageShare, UsageWindow};
 
 /// Top-level response from `GET /api/oauth/usage`.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, PartialEq)]
@@ -22,6 +23,31 @@ pub struct UsageResponse {
     pub limits: Vec<Limit>,
     #[serde(default)]
     pub extra_usage: Option<ExtraUsageBlock>,
+    /// Per-product split of the weekly window (Claude Code, Chats, Cowork,
+    /// Claude Duet, …). Not a quota of its own: every row counts against
+    /// `seven_day`.
+    #[serde(default)]
+    pub seven_day_breakdown: Option<Breakdown>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, Serialize, PartialEq)]
+pub struct Breakdown {
+    #[serde(default)]
+    pub rows: Vec<BreakdownRow>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, Serialize, PartialEq)]
+pub struct BreakdownRow {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Share of the week's usage that went to this product (rows sum to ~100).
+    #[serde(default, deserialize_with = "de_f64_or_null")]
+    pub percent: f64,
+    /// How much of the weekly limit this product used.
+    #[serde(default, deserialize_with = "de_f64_or_null")]
+    pub percent_of_limit: f64,
 }
 
 /// Newer Anthropic responses expose model-specific weekly quotas in `limits`.
@@ -117,10 +143,10 @@ impl UsageResponse {
     /// the credentials file (since the usage endpoint doesn't include it).
     pub fn into_snapshot(self, plan_label: String) -> AnthropicSnapshot {
         // Window durations are constants per claudebar:172-173.
-        const SESSION: chrono::Duration = chrono::Duration::hours(5);
-        const WEEKLY: chrono::Duration = chrono::Duration::days(7);
+        const SESSION: SignedDuration = SignedDuration::from_hours(5);
+        const WEEKLY: SignedDuration = SignedDuration::from_hours(7 * 24);
 
-        fn to_window(w: Option<Window>, dur: chrono::Duration) -> UsageWindow {
+        fn to_window(w: Option<Window>, dur: SignedDuration) -> UsageWindow {
             let Some(w) = w else {
                 return UsageWindow {
                     utilization_pct: 0,
@@ -134,8 +160,7 @@ impl UsageResponse {
                 resets_at: w
                     .resets_at
                     .as_deref()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&chrono::Utc)),
+                    .and_then(|s| s.parse::<Timestamp>().ok()),
                 window_duration: dur,
             }
         }
@@ -145,6 +170,7 @@ impl UsageResponse {
             .iter()
             .find(|quota| quota.name.eq_ignore_ascii_case("fable"))
             .map(|quota| quota.window.clone());
+        let weekly_breakdown = self.weekly_breakdown();
         let session = to_window(self.five_hour, SESSION);
         let weekly = to_window(self.seven_day, WEEKLY);
         let sonnet = self.seven_day_sonnet.map(|w| to_window(Some(w), WEEKLY));
@@ -163,11 +189,39 @@ impl UsageResponse {
             sonnet,
             fable,
             model_quotas,
+            weekly_breakdown,
             extra,
         }
     }
 
-    fn model_quotas(&self, dur: chrono::Duration) -> Vec<ModelQuota> {
+    fn weekly_breakdown(&self) -> Vec<UsageShare> {
+        let Some(b) = self.seven_day_breakdown.as_ref() else {
+            return Vec::new();
+        };
+        b.rows
+            .iter()
+            .filter_map(|row| {
+                let key = row.key.trim();
+                let name = row
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(key);
+                if name.is_empty() {
+                    return None;
+                }
+                Some(UsageShare {
+                    key: key.to_string(),
+                    name: name.to_string(),
+                    share_pct: row.percent.round() as i32,
+                    limit_pct: row.percent_of_limit.round() as i32,
+                })
+            })
+            .collect()
+    }
+
+    fn model_quotas(&self, dur: SignedDuration) -> Vec<ModelQuota> {
         self.limits
             .iter()
             .filter_map(|limit| {
@@ -190,8 +244,7 @@ impl UsageResponse {
                         resets_at: limit
                             .resets_at
                             .as_deref()
-                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                            .map(|dt| dt.with_timezone(&chrono::Utc)),
+                            .and_then(|s| s.parse::<Timestamp>().ok()),
                         window_duration: dur,
                     },
                 })
@@ -245,7 +298,7 @@ mod tests {
                 {
                     "kind": "weekly_scoped",
                     "percent": 52,
-                    "resets_at": "2026-07-07T15:00:00.009272+00:00",
+                    "resets_at": "2026-07-07T12:00:00.009272-03:00",
                     "scope": {
                         "model": {
                             "id": null,
@@ -260,10 +313,49 @@ mod tests {
         let snap = resp.into_snapshot("Max 5x".into());
         let fable = snap.fable.as_ref().unwrap();
         assert_eq!(fable.utilization_pct, 52);
-        assert!(fable.resets_at.is_some());
-        assert_eq!(fable.window_duration, chrono::Duration::days(7));
+        assert_eq!(
+            crate::format::rfc3339(fable.resets_at.unwrap()),
+            "2026-07-07T15:00:00.009272+00:00"
+        );
+        assert_eq!(fable.window_duration, SignedDuration::from_hours(7 * 24));
         assert_eq!(snap.model_quotas.len(), 1);
         assert_eq!(snap.model_quotas[0].name, "Fable");
+    }
+
+    #[test]
+    fn parses_weekly_breakdown_rows() {
+        let raw = r#"{
+            "five_hour": null,
+            "seven_day": {"utilization": 58.0},
+            "seven_day_breakdown": {
+                "as_of": "2026-12-11T09:53:31.017484+00:00",
+                "rows": [
+                    {"key": "claude_code", "display_name": "Claude Code", "percent": 70, "percent_of_limit": 40.6},
+                    {"key": "claude_duet", "display_name": "Claude Duet", "percent": 30, "percent_of_limit": 17.4},
+                    {"key": "other", "display_name": null, "percent": null, "percent_of_limit": 0},
+                    {"key": "", "display_name": "  "}
+                ]
+            }
+        }"#;
+        let resp: UsageResponse = serde_json::from_str(raw).unwrap();
+        let snap = resp.into_snapshot("Max 5x".into());
+        let rows = &snap.weekly_breakdown;
+        assert_eq!(rows.len(), 3, "a row with neither key nor name is dropped");
+        assert_eq!(rows[0].name, "Claude Code");
+        assert_eq!(rows[0].share_pct, 70);
+        assert_eq!(rows[0].limit_pct, 41);
+        assert_eq!(rows[1].key, "claude_duet");
+        assert_eq!(rows[1].name, "Claude Duet");
+        assert_eq!(rows[1].limit_pct, 17);
+        assert_eq!(rows[2].name, "other", "falls back to the key");
+        assert_eq!(rows[2].share_pct, 0);
+    }
+
+    #[test]
+    fn missing_breakdown_is_empty() {
+        let resp: UsageResponse =
+            serde_json::from_str(r#"{"seven_day": {"utilization": 1}}"#).unwrap();
+        assert!(resp.into_snapshot("Pro".into()).weekly_breakdown.is_empty());
     }
 
     #[test]

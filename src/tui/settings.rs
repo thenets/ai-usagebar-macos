@@ -54,7 +54,7 @@ impl Focus {
 }
 
 /// Per-field text-input state — cursor + buffer + reveal flag.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct KeyInput {
     pub buf: String,
     /// Char-index cursor position (0..=buf.chars().count()).
@@ -65,6 +65,12 @@ pub struct KeyInput {
     /// the value back (avoids clobbering an existing key with the empty
     /// placeholder the user opened the dialog with).
     pub dirty: bool,
+}
+
+impl std::fmt::Debug for KeyInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyInput").finish_non_exhaustive()
+    }
 }
 
 impl KeyInput {
@@ -320,13 +326,15 @@ fn save_to_config_default(state: &SettingsState) -> Result<()> {
 /// Same as `save_to_config_default` but with an explicit path — exposed
 /// for tests.
 pub fn save_to_path(state: &SettingsState, path: &Path) -> Result<()> {
-    let original = std::fs::read_to_string(path).unwrap_or_default();
+    let original = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(AppError::io_at(path, e)),
+    };
     let mut doc: DocumentMut = if original.trim().is_empty() {
         DocumentMut::new()
     } else {
-        original.parse().map_err(|e: toml_edit::TomlError| {
-            AppError::Other(format!("config.toml not parseable: {e}"))
-        })?
+        original.parse().map_err(|_| AppError::Toml)?
     };
 
     // [ui].primary

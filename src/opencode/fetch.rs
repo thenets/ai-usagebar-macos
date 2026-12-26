@@ -44,6 +44,10 @@ pub async fn fetch_snapshot(
     cache.ensure_dir()?;
     let _lock = acquire_lock(&cache.lock_path(), LOCK_TIMEOUT)?;
 
+    cache.begin_api_session(api_key)?;
+    if let Some(delay) = cache.rate_limit_remaining() {
+        return rate_limited(cache, delay);
+    }
     if let Some(bytes) = cache.fresh_payload(cache_ttl)? {
         return Ok(reuse(bytes, cache, false));
     }
@@ -59,7 +63,19 @@ pub async fn fetch_snapshot(
                 cache_age: Some(Duration::ZERO),
             })
         }
+        Err(AppError::RateLimited { retry_after }) => {
+            let delay = cache.record_rate_limit(retry_after)?;
+            rate_limited(cache, delay)
+        }
         Err(e) if e.is_transient() => fallback_silent(cache),
+        Err(
+            error @ AppError::Http {
+                status: 401 | 403, ..
+            },
+        ) => {
+            cache.discard_snapshot()?;
+            Err(error)
+        }
         Err(AppError::Http { status, body }) => {
             cache.mark_stale();
             cache.write_last_error(status, &body);
@@ -83,6 +99,13 @@ fn reuse(bytes: Vec<u8>, cache: &Cache, stale: bool) -> FetchOutcome {
         last_error: cache.read_last_error(),
         cache_age: cache.payload_age(),
     }
+}
+
+fn rate_limited(cache: &Cache, delay: Duration) -> Result<FetchOutcome> {
+    let bytes = cache.maybe_payload()?.ok_or(AppError::RateLimited {
+        retry_after: Some(delay),
+    })?;
+    Ok(reuse(bytes, cache, true))
 }
 
 fn fallback_silent(cache: &Cache) -> Result<FetchOutcome> {
@@ -115,20 +138,11 @@ async fn fetch_live(client: &reqwest::Client, url: &str, api_key: &str) -> Resul
     .await
     .map_err(|_| AppError::Transport(format!("opencode timeout: {url}")))??;
 
-    let status = resp.status();
-    let bytes = resp.bytes().await?.to_vec();
-
-    if !status.is_success() {
-        let body = String::from_utf8_lossy(&bytes).chars().take(200).collect();
-        return Err(AppError::Http {
-            status: status.as_u16(),
-            body,
-        });
-    }
+    let bytes = crate::http::usage_body(resp).await?;
 
     // Sanity check we got a valid envelope. Schema drift surfaces here.
     let _: Envelope = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::Schema(format!("opencode usage response: {e}")))?;
+        .map_err(|_| AppError::Schema("Invalid opencode usage response".into()))?;
     Ok(bytes)
 }
 
@@ -189,7 +203,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_401_falls_back_to_cache_when_present() {
+    async fn http_401_discards_cached_usage() {
         let mut server = mockito::Server::new_async().await;
         server
             .mock("GET", PATH)
@@ -199,6 +213,7 @@ mod tests {
             .await;
 
         let (_td, cache) = cache_fixture();
+        cache.begin_api_session("k").unwrap();
         cache
             .write_payload(br#"{"usage":{"rolling":{"percent":10}}}"#)
             .unwrap();
@@ -211,11 +226,9 @@ mod tests {
             &endpoints(&server),
             Duration::from_secs(0),
         )
-        .await
-        .unwrap();
-        assert!(out.stale);
-        assert_eq!(out.snapshot.session.as_ref().unwrap().utilization_pct, 10);
-        assert_eq!(out.last_error.as_ref().map(|(c, _)| *c), Some(401));
+        .await;
+        assert!(matches!(out, Err(AppError::Http { status: 401, .. })));
+        assert!(!cache.payload_path().exists());
     }
 
     #[tokio::test]

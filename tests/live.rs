@@ -46,13 +46,6 @@ use ai_usagebar::opencode;
 use ai_usagebar::openrouter;
 use ai_usagebar::zai;
 
-fn xdg_cache_for(test: &str) -> Cache {
-    // Use a per-test scratch dir so smoke tests don't clobber the real cache.
-    let base = std::env::temp_dir().join(format!("ai-usagebar-smoke-{test}"));
-    let _ = std::fs::remove_dir_all(&base);
-    Cache::at(base)
-}
-
 fn assert_pct(label: &str, p: i32) {
     assert!(
         (0..=100).contains(&p),
@@ -81,11 +74,9 @@ async fn anthropic_live() {
             Err(err) => panic!("anthropic_live: failed to read Claude credentials: {err}"),
         }
     }
-    let cache = xdg_cache_for("anthropic");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let cache = Cache::at(temp.path().to_owned());
+    let client = ai_usagebar::http::client().unwrap();
     let endpoints = anthropic::fetch::Endpoints::default();
     let out = anthropic::fetch_snapshot(
         &client,
@@ -129,11 +120,9 @@ async fn openai_live() {
         "no Codex credentials at {} — log in with `codex login` first",
         creds_path.display()
     );
-    let cache = xdg_cache_for("openai");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let cache = Cache::at(temp.path().to_owned());
+    let client = ai_usagebar::http::client().unwrap();
     let endpoints = openai::fetch::Endpoints::default();
     let out = openai::fetch_snapshot(
         &client,
@@ -146,13 +135,18 @@ async fn openai_live() {
     .expect("openai fetch should succeed against the real API");
 
     assert!(!out.snapshot.plan.is_empty(), "openai plan label empty");
-    assert_pct("openai.session", out.snapshot.session.utilization_pct);
-    assert_pct("openai.weekly", out.snapshot.weekly.utilization_pct);
+    assert!(out.snapshot.session.is_some() || out.snapshot.weekly.is_some());
+    if let Some(w) = &out.snapshot.session {
+        assert_pct("openai.session", w.utilization_pct);
+    }
+    if let Some(w) = &out.snapshot.weekly {
+        assert_pct("openai.weekly", w.utilization_pct);
+    }
     println!(
-        "✅ openai — plan={}, session={}%, weekly={}%, credits={:?}",
+        "✅ openai — plan={}, session={:?}, weekly={:?}, credits={:?}",
         out.snapshot.plan,
-        out.snapshot.session.utilization_pct,
-        out.snapshot.weekly.utilization_pct,
+        out.snapshot.session.map(|w| w.utilization_pct),
+        out.snapshot.weekly.map(|w| w.utilization_pct),
         out.snapshot.credits.map(|c| c.balance),
     );
 }
@@ -162,11 +156,9 @@ async fn openai_live() {
 async fn zai_live() {
     let api_key = std::env::var("ZAI_API_KEY")
         .expect("ZAI_API_KEY must be set (source ~/.config/zsh/secrets)");
-    let cache = xdg_cache_for("zai");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let cache = Cache::at(temp.path().to_owned());
+    let client = ai_usagebar::http::client().unwrap();
     let endpoints = zai::fetch::Endpoints::default();
     let out = zai::fetch_snapshot(
         &client,
@@ -209,11 +201,9 @@ async fn zai_live() {
 async fn openrouter_live() {
     let api_key = std::env::var("OPENROUTER_API_KEY")
         .expect("OPENROUTER_API_KEY must be set (source ~/.config/zsh/secrets)");
-    let cache = xdg_cache_for("openrouter");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let cache = Cache::at(temp.path().to_owned());
+    let client = ai_usagebar::http::client().unwrap();
     let endpoints = openrouter::fetch::Endpoints::default();
     let out = openrouter::fetch_snapshot(
         &client,
@@ -246,11 +236,9 @@ async fn opencode_live() {
     // `opencode auth login` stored under ~/.local/share/opencode.
     let api_key = opencode::creds::resolve(&Default::default())
         .expect("OpenCode Go key: run `opencode auth login` or export OPENCODE_GO_API_KEY");
-    let cache = xdg_cache_for("opencode");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let cache = Cache::at(temp.path().to_owned());
+    let client = ai_usagebar::http::client().unwrap();
     let endpoints = opencode::fetch::Endpoints::default();
     let out = opencode::fetch_snapshot(
         &client,

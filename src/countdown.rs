@@ -6,19 +6,19 @@
 //!   - ≥1 day remaining → `"{d}d {h}h"`
 //!   - otherwise → `"{h}h {mm}m"` (zero-padded minutes)
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Format `reset - now` as a short human string.
 ///
 /// Same buckets as claudebar; `None` for `reset` returns `"—"`, matching the
 /// shell behavior where `[[ -z "$ts" ]]` short-circuits.
-pub fn format(reset: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+pub fn format(reset: Option<Timestamp>, now: Timestamp) -> String {
     let Some(reset) = reset else {
         return "—".to_string();
     };
 
-    let diff = reset.signed_duration_since(now);
-    let secs = diff.num_seconds();
+    let diff = reset.duration_since(now);
+    let secs = diff.as_secs();
     if secs <= 0 {
         return "now".to_string();
     }
@@ -37,10 +37,12 @@ pub fn format(reset: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::{SignedDuration, civil::datetime, tz::TimeZone};
 
-    fn at(year: i32, month: u32, day: u32, h: u32, m: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(year, month, day, h, m, 0).unwrap()
+    fn at(year: i16, month: i8, day: i8, h: i8, m: i8) -> Timestamp {
+        TimeZone::UTC
+            .to_timestamp(datetime(year, month, day, h, m, 0, 0))
+            .unwrap()
     }
 
     #[test]
@@ -61,6 +63,25 @@ mod tests {
         // Bash uses `<= 0`, so a zero diff is "now".
         let t = at(2026, 5, 23, 12, 0);
         assert_eq!(format(Some(t), t), "now");
+    }
+
+    #[test]
+    fn less_than_one_whole_second_renders_now() {
+        let now = at(2026, 5, 23, 12, 0);
+        let fraction = SignedDuration::from_millis(999);
+        assert_eq!(format(Some(now + fraction), now), "now");
+        assert_eq!(format(Some(now - fraction), now), "now");
+    }
+
+    #[test]
+    fn countdown_uses_elapsed_time_across_dst() {
+        let now = "2026-03-08T01:30:00-05:00".parse().unwrap();
+        let reset = "2026-03-08T03:30:00-04:00".parse().unwrap();
+        assert_eq!(format(Some(reset), now), "1h 00m");
+
+        let now = "2026-11-01T01:30:00-04:00".parse().unwrap();
+        let reset = "2026-11-01T01:30:00-05:00".parse().unwrap();
+        assert_eq!(format(Some(reset), now), "1h 00m");
     }
 
     #[test]
@@ -95,7 +116,7 @@ mod tests {
     fn one_second_remaining_renders_zero_hours() {
         // Mirrors claudebar: anything > 0 but < 1 min → "0h 00m"
         let now = at(2026, 5, 23, 12, 0);
-        let reset = now + chrono::Duration::seconds(1);
+        let reset = now + SignedDuration::from_secs(1);
         assert_eq!(format(Some(reset), now), "0h 00m");
     }
 }

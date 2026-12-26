@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::time::Duration;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use reqwest::Client;
 use serde_json::{Value, json};
 
@@ -22,7 +22,7 @@ use crate::usage::{
     AnthropicSnapshot, DeepseekSnapshot, OpenAiSnapshot, OpenAiSource, OpenRouterSnapshot,
     OpencodeSnapshot, UsageWindow, ZaiSnapshot,
 };
-use crate::vendor::{HTTP_CLIENT_TIMEOUT, RenderOpts, VendorOutcome};
+use crate::vendor::{RenderOpts, VendorOutcome};
 use crate::waybar::WaybarOutput;
 use crate::widget::cli::{Cli, Vendor};
 use crate::widget::pretty::print_pretty;
@@ -46,7 +46,9 @@ pub async fn run(cli: Cli) -> i32 {
 /// Cycle to the next/prev enabled vendor and signal waybar to refresh.
 /// Always exits 0 — Waybar swallows non-zero exits anyway.
 async fn run_cycle(cli: &Cli) -> i32 {
-    let config = Config::load().unwrap_or_default();
+    let Ok(config) = Config::load() else {
+        return 0;
+    };
     let enabled = config.enabled_vendors();
     if enabled.is_empty() {
         return 0;
@@ -91,8 +93,7 @@ async fn run_once(cli: &Cli, out: &mut impl Write) {
                 let _ = writeln!(out, "{}", serde_json::to_string(&value).unwrap_or_default());
             }
             Err(e) => {
-                let output = fallback(&e, cli);
-                let _ = out.write_all(output.to_json_line().as_bytes());
+                let _ = writeln!(out, "{}", json_failure(&e, cli));
             }
         }
         let _ = out.flush();
@@ -113,7 +114,7 @@ async fn run_once(cli: &Cli, out: &mut impl Write) {
 }
 
 async fn build_output(cli: &Cli) -> Result<WaybarOutput> {
-    let config = Config::load().unwrap_or_default();
+    let config = Config::load()?;
     let vendor = cli.resolved_vendor(&config);
     if !config.is_enabled(vendor.to_id()) {
         return Err(AppError::Other(format!(
@@ -133,7 +134,7 @@ async fn build_output(cli: &Cli) -> Result<WaybarOutput> {
 }
 
 async fn build_json_output(cli: &Cli) -> Result<Value> {
-    let config = Config::load().unwrap_or_default();
+    let config = Config::load()?;
     let vendor = cli.resolved_vendor(&config);
     if !config.is_enabled(vendor.to_id()) {
         return Err(AppError::Other(format!(
@@ -162,9 +163,20 @@ async fn anthropic_json(cli: &Cli, config: &Config) -> Result<Value> {
             None => anthropic::creds::default_path()?,
         },
     };
+    let cache = cache.for_credentials(
+        &creds_path,
+        cfg!(target_os = "macos") && creds_path == anthropic::creds::default_path()?,
+    )?;
     let endpoints = anthropic::fetch::Endpoints::default();
-    let outcome =
-        anthropic::fetch_snapshot(&client, &creds_path, &cache, &endpoints, DEFAULT_TTL).await?;
+    let outcome = anthropic::fetch::fetch_snapshot_with_policy(
+        &client,
+        &creds_path,
+        &cache,
+        &endpoints,
+        DEFAULT_TTL,
+        config.anthropic.allow_token_refresh,
+    )
+    .await?;
 
     Ok(json_output(
         Vendor::Anthropic,
@@ -182,9 +194,17 @@ async fn openai_json(cli: &Cli, config: &Config) -> Result<Value> {
         Some(p) => p.to_path_buf(),
         None => openai::creds::default_path()?,
     };
+    let cache = cache.for_credentials(&creds_path, false)?;
     let endpoints = openai::fetch::Endpoints::default();
-    let outcome =
-        openai::fetch_snapshot(&client, &creds_path, &cache, &endpoints, DEFAULT_TTL).await?;
+    let outcome = openai::fetch::fetch_snapshot_with_policy(
+        &client,
+        &creds_path,
+        &cache,
+        &endpoints,
+        DEFAULT_TTL,
+        config.openai.allow_token_refresh,
+    )
+    .await?;
 
     Ok(json_output(
         Vendor::Openai,
@@ -289,13 +309,22 @@ async fn openai_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
         Some(p) => p.to_path_buf(),
         None => openai::creds::default_path()?,
     };
+    let cache = cache.for_credentials(&creds_path, false)?;
     let endpoints = openai::fetch::Endpoints::default();
-    let outcome =
-        match openai::fetch_snapshot(&client, &creds_path, &cache, &endpoints, DEFAULT_TTL).await {
-            Ok(o) => o,
-            Err(e) if e.is_transient() => return Ok(WaybarOutput::loading(cli.icon.as_deref())),
-            Err(e) => return Err(e),
-        };
+    let outcome = match openai::fetch::fetch_snapshot_with_policy(
+        &client,
+        &creds_path,
+        &cache,
+        &endpoints,
+        DEFAULT_TTL,
+        config.openai.allow_token_refresh,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(e) if e.is_transient() => return Ok(WaybarOutput::loading(cli.icon.as_deref())),
+        Err(e) => return Err(e),
+    };
 
     let theme = theme_from_cli(cli);
     let snap = outcome.snapshot.clone();
@@ -306,7 +335,7 @@ async fn openai_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
         &snap,
         &theme,
         &opts,
-        chrono::Utc::now(),
+        Timestamp::now(),
     ))
 }
 
@@ -343,7 +372,7 @@ async fn zai_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
         &snap,
         &theme,
         &opts,
-        chrono::Utc::now(),
+        Timestamp::now(),
     ))
 }
 
@@ -368,7 +397,7 @@ async fn opencode_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
         &snap,
         &theme,
         &opts,
-        chrono::Utc::now(),
+        Timestamp::now(),
     ))
 }
 
@@ -405,7 +434,7 @@ async fn openrouter_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
         &snap,
         &theme,
         &opts,
-        chrono::Utc::now(),
+        Timestamp::now(),
     ))
 }
 
@@ -434,7 +463,7 @@ async fn deepseek_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
         &snap,
         &theme,
         &opts,
-        chrono::Utc::now(),
+        Timestamp::now(),
     ))
 }
 
@@ -448,13 +477,18 @@ async fn anthropic_output(cli: &Cli, config: &Config) -> Result<WaybarOutput> {
             None => anthropic::creds::default_path()?,
         },
     };
+    let cache = cache.for_credentials(
+        &creds_path,
+        cfg!(target_os = "macos") && creds_path == anthropic::creds::default_path()?,
+    )?;
     let endpoints = anthropic::fetch::Endpoints::default();
-    let outcome = match anthropic::fetch_snapshot(
+    let outcome = match anthropic::fetch::fetch_snapshot_with_policy(
         &client,
         &creds_path,
         &cache,
         &endpoints,
         DEFAULT_TTL,
+        config.anthropic.allow_token_refresh,
     )
     .await
     {
@@ -485,16 +519,13 @@ fn render_with_theme(outcome: &FetchOutcome, theme: &Theme, cli: &Cli) -> Waybar
         pace_tolerance: cli.pace_tolerance,
         format_pace_color: cli.format_pace_color,
         tooltip_pace_pts: cli.tooltip_pace_pts,
-        now: Utc::now(),
+        now: Timestamp::now(),
     };
     render_anthropic(&input)
 }
 
 fn http_client() -> Result<Client> {
-    Client::builder()
-        .timeout(HTTP_CLIENT_TIMEOUT)
-        .build()
-        .map_err(|e| AppError::Other(format!("http client init: {e}")))
+    crate::http::client().map_err(|e| AppError::Other(format!("http client init: {e}")))
 }
 
 fn vendor_cache(cli: &Cli, vendor: &str) -> Result<Cache> {
@@ -513,6 +544,12 @@ fn theme_from_cli(cli: &Cli) -> Theme {
     )
 }
 
+fn json_failure(error: &AppError, cli: &Cli) -> Value {
+    let mut output = json!(fallback(error, cli));
+    output["clear_snapshot"] = json!(true);
+    output
+}
+
 fn json_output(
     vendor: Vendor,
     stale: bool,
@@ -522,6 +559,7 @@ fn json_output(
 ) -> Value {
     json!({
         "vendor": vendor.to_id().slug(),
+        "session_verified": true,
         "stale": stale,
         "cache_age_seconds": cache_age.map(|age| age.as_secs()),
         "last_error": last_error.map(|(status, body)| json!({
@@ -535,8 +573,8 @@ fn json_output(
 fn usage_window_json(window: &UsageWindow) -> Value {
     json!({
         "utilization_pct": window.utilization_pct,
-        "resets_at": window.resets_at.map(|dt| dt.to_rfc3339()),
-        "window_seconds": window.window_duration.num_seconds(),
+        "resets_at": window.resets_at.map(crate::format::rfc3339),
+        "window_seconds": window.window_duration.as_secs(),
     })
 }
 
@@ -550,6 +588,12 @@ fn anthropic_snapshot_json(snapshot: &AnthropicSnapshot) -> Value {
         "model_quotas": snapshot.model_quotas.iter().map(|quota| json!({
             "name": quota.name,
             "window": usage_window_json(&quota.window),
+        })).collect::<Vec<_>>(),
+        "weekly_breakdown": snapshot.weekly_breakdown.iter().map(|row| json!({
+            "key": row.key,
+            "name": row.name,
+            "share_pct": row.share_pct,
+            "limit_pct": row.limit_pct,
         })).collect::<Vec<_>>(),
         "extra": snapshot.extra.map(|extra| json!({
             "limit_cents": extra.limit.0,
@@ -565,8 +609,8 @@ fn openai_snapshot_json(snapshot: &OpenAiSnapshot) -> Value {
     json!({
         "plan": snapshot.plan,
         "source": openai_source_json(snapshot.source),
-        "session": usage_window_json(&snapshot.session),
-        "weekly": usage_window_json(&snapshot.weekly),
+        "session": snapshot.session.as_ref().map(usage_window_json),
+        "weekly": snapshot.weekly.as_ref().map(usage_window_json),
         "code_review": snapshot.code_review.as_ref().map(usage_window_json),
         "credits": snapshot.credits.as_ref().map(|credits| json!({
             "balance": credits.balance,
@@ -644,8 +688,9 @@ fn fallback(err: &AppError, _cli: &Cli) -> WaybarOutput {
         AppError::Schema(m) => format!("API schema drift.\n{m}"),
         AppError::Io { path, source } => format!("I/O error at {}.\n{source}", path.display()),
         AppError::Other(m) | AppError::Transport(m) => m.clone(),
-        AppError::Json(e) => format!("JSON error: {e}"),
-        AppError::Toml(e) => format!("TOML error: {e}"),
+        AppError::Json(_) => "Invalid JSON data".into(),
+        AppError::Toml => "Invalid TOML configuration".into(),
+        AppError::RateLimited { .. } => err.to_string(),
         AppError::IoBare(e) => format!("I/O error: {e}"),
     };
     WaybarOutput::error(&tooltip)
@@ -664,6 +709,22 @@ mod tests {
         Cli::parse_from(["ai-usagebar"])
     }
 
+    #[test]
+    fn json_session_metadata_distinguishes_failures_from_cache_hits() {
+        let ok = json_output(
+            Vendor::Anthropic,
+            true,
+            None,
+            Some(Duration::ZERO),
+            json!({}),
+        );
+        assert_eq!(ok["session_verified"], true);
+        let error = json_failure(&AppError::Toml, &cli_default());
+        assert_eq!(error["clear_snapshot"], true);
+        assert!(error["text"].is_string());
+        assert!(error.get("snapshot").is_none());
+    }
+
     fn dummy_outcome() -> FetchOutcome {
         FetchOutcome {
             snapshot: AnthropicSnapshot {
@@ -671,16 +732,17 @@ mod tests {
                 session: UsageWindow {
                     utilization_pct: 25,
                     resets_at: None,
-                    window_duration: chrono::Duration::hours(5),
+                    window_duration: jiff::SignedDuration::from_hours(5),
                 },
                 weekly: UsageWindow {
                     utilization_pct: 10,
                     resets_at: None,
-                    window_duration: chrono::Duration::days(7),
+                    window_duration: jiff::SignedDuration::from_hours(24 * 7),
                 },
                 sonnet: None,
                 fable: None,
                 model_quotas: Vec::new(),
+                weekly_breakdown: Vec::new(),
                 extra: None,
             },
             stale: false,

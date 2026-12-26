@@ -1,0 +1,155 @@
+import Foundation
+
+@main
+struct SecurityChecks {
+    static func main() throws {
+        // This system executable is inspected without running it.
+        assert(trustedExecutable(at: "/usr/bin/true") == "/usr/bin/true")
+        assert(trustedExecutable(at: "usr/bin/true") == nil)
+        assert(trustedExecutable(at: "/usr/bin") == nil)
+        assert(trustedExecutable(at: "/usr/bin/true\u{0}") == nil)
+
+        let fm = FileManager.default
+        let fixtureRoot = CommandLine.arguments.dropFirst().first.map { URL(fileURLWithPath: $0) }
+            ?? fm.temporaryDirectory
+        let temp = fixtureRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: false,
+                               attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: temp) }
+        let executable = temp.appendingPathComponent("usage engine")
+        try Data("synthetic fixture".utf8).write(to: executable)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let link = temp.appendingPathComponent("usage tool")
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: executable.lastPathComponent)
+        if CommandLine.arguments.count > 1 {
+            // An explicitly supplied fixture directory must have protected ancestry.
+            let canonicalPath = executable.resolvingSymlinksInPath().path
+            let systemPath = canonicalPath.hasPrefix("/var/") ? "/private" + canonicalPath : canonicalPath
+            assert(trustedExecutable(at: executable.path) == systemPath)
+            assert(trustedExecutable(at: link.path) == systemPath)
+
+            let original = UsageEngine(configuredPath: link.path)
+            assert(original?.executable == systemPath)
+            try Data("replacement fixture".utf8).write(to: executable, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            let replacement = UsageEngine(configuredPath: link.path)
+            assert(replacement?.executable == systemPath)
+            assert(replacement != original)
+        }
+
+        try fm.setAttributes([.posixPermissions: 0o770], ofItemAtPath: temp.path)
+        assert(trustedExecutable(at: link.path) == nil)
+
+        let literalPath = "/Applications/Usage & Reports' Tools/ai-usagebar-tui"
+        let scriptArguments = tuiScriptArguments(for: literalPath)
+        assert(scriptArguments.last == literalPath)
+        assert(!scriptArguments.dropLast().contains { $0.contains(literalPath) })
+        assert(scriptArguments.contains { $0.contains("quoted form of (item 1 of argv)") })
+
+        let output = Pipe()
+        let payload = Data("fixture".utf8)
+        try output.fileHandleForWriting.write(contentsOf: payload)
+        try output.fileHandleForWriting.close()
+        assert(readEngineOutput(from: output.fileHandleForReading.fileDescriptor,
+                                before: .now() + .seconds(1), limit: 7) == payload)
+        let tooLarge = Pipe()
+        try tooLarge.fileHandleForWriting.write(contentsOf: payload)
+        try tooLarge.fileHandleForWriting.close()
+        assert(readEngineOutput(from: tooLarge.fileHandleForReading.fileDescriptor,
+                                before: .now() + .seconds(1), limit: 6) == nil)
+        let idle = Pipe()
+        assert(readEngineOutput(from: idle.fileHandleForReading.fileDescriptor,
+                                before: .now() + .milliseconds(10), limit: 7) == nil)
+
+        assert(refreshInterval(.nan) == 30)
+        assert(refreshInterval(.infinity) == 30)
+        assert(refreshInterval(0) == 30)
+        assert(refreshInterval(0.01) == 5)
+        assert(refreshInterval(30) == 30)
+        assert(refreshInterval(100_000) == 3600)
+
+        try testEngineReadings()
+    }
+
+    static func testEngineReadings() throws {
+        let vendor = "anthropic"
+        let payload: [String: Any] = [
+            "vendor": vendor,
+            "stale": false,
+            "cache_age_seconds": 0,
+            "snapshot": ["weekly": ["utilization_pct": 24], "credits": ["balance": "50"]],
+        ]
+        func decode(_ fields: [String: Any]) throws -> EngineReading {
+            EngineReading.decode(try JSONSerialization.data(withJSONObject: fields), vendor: vendor)
+        }
+
+        let fresh = try decode(payload)
+        guard case .snapshot(let snapshot, staleAge: nil) = fresh else {
+            preconditionFailure("A valid fresh snapshot was rejected")
+        }
+        assert(snapshot.weekly.pct == 24)
+        assert(snapshot.creditBalance == "50")
+        assert(fresh.validFor(refreshInterval: 3600) == .seconds(3630))
+
+        let marker = ["clear_snapshot": true, "text": "⚠"] as [String: Any]
+        let unavailable: EngineReading = .unavailable("Claude usage is unavailable.")
+        let rejected: [[String: Any]] = [
+            marker,
+            payload.merging(marker) { _, new in new },
+            payload.merging(["vendor": "openai"]) { _, new in new },
+            payload.merging(["session_verified": false]) { _, new in new },
+            payload.merging(["last_error": ["status": 401]]) { _, new in new },
+            payload.merging(["last_error": ["status": 403]]) { _, new in new },
+            payload.merging(["stale": true]) { _, new in new },
+            payload.merging(["stale": true, "session_verified": true, "cache_age_seconds": 120]) { _, new in new },
+            payload.merging(["stale": true, "session_verified": true, "cache_age_seconds": -1]) { _, new in new },
+            payload.merging(["stale": true, "session_verified": true, "cache_age_seconds": "119"]) { _, new in new },
+        ]
+        for fixture in rejected {
+            let reading = try decode(fixture)
+            assert(reading == unavailable)
+            assert(reading.validFor(refreshInterval: 30) == .zero)
+        }
+        let noOutput = EngineReading.decode(Data(), vendor: vendor)
+        assert(noOutput == unavailable)
+        let rawOutput = EngineReading.decode(Data("invalid account snapshot".utf8), vendor: vendor)
+        assert(rawOutput == unavailable)
+        let fallback = try decode(["text": "<span>⚠</span>"])
+        assert(fallback == .unavailable("⚠"))
+
+        let stale = payload.merging(["stale": true, "session_verified": true]) { _, new in new }
+        let first = try decode(stale.merging(["cache_age_seconds": 90]) { _, new in new })
+        let second = try decode(stale.merging(["cache_age_seconds": 115, "last_error": ["status": 429]]) { _, new in new })
+        assert(first == .snapshot(snapshot, staleAge: 90))
+        assert(second == .snapshot(snapshot, staleAge: 115))
+        let firstReceived = ContinuousClock().now
+        let secondReceived = firstReceived + .seconds(25)
+        assert(firstReceived + first.validFor(refreshInterval: 3600)
+               == secondReceived + second.validFor(refreshInterval: 3600))
+
+        var readings = UsageReadings()
+        let codexData = try JSONSerialization.data(withJSONObject: payload.merging([
+            "vendor": "openai", "session_verified": true,
+        ]) { _, new in new })
+        let codex = EngineReading.decode(codexData, vendor: "openai")
+        readings.apply(codex, vendor: "openai", receivedAt: firstReceived, interval: 30)
+        readings.apply(fresh, vendor: vendor, receivedAt: firstReceived, interval: 30)
+        assert(readings.snapshots.count == 2)
+        readings.apply(unavailable, vendor: vendor, receivedAt: firstReceived, interval: 30)
+        assert(readings.snapshots[vendor] == nil)
+        assert(readings.failures[vendor] != nil)
+        assert(readings.snapshots["openai"]?.weekly.pct == 24)
+        readings.apply(first, vendor: vendor, receivedAt: firstReceived, interval: 30)
+        assert(readings.failures[vendor] == nil)
+        readings.apply(second, vendor: vendor, receivedAt: secondReceived, interval: 30)
+        assert(readings.nextExpiry == firstReceived + .seconds(30))
+        readings.expire(at: firstReceived + .seconds(29))
+        assert(readings.snapshots.count == 2)
+        readings.expire(at: firstReceived + .seconds(30))
+        assert(readings.snapshots[vendor] == nil)
+        assert(readings.nextExpiry == firstReceived + .seconds(60))
+        readings.expire(at: firstReceived + .seconds(60))
+        assert(readings.snapshots.isEmpty)
+        assert(readings.nextExpiry == nil)
+    }
+}

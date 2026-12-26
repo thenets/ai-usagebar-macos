@@ -1,9 +1,8 @@
 # AI Usage Bar — macOS menu bar app
 
 The native macOS menu bar app of
-[`ai-usagebar-macos`](../README.md). It shows your **Claude Code** 5-hour usage
-next to the clock — the percentage and time-to-reset — with a native SwiftUI
-dropdown of per-window gauges.
+[`ai-usagebar-macos`](../README.md). It shows weekly usage for **Claude Code**
+and **Codex** next to the clock. Click to see gauges and reset countdowns.
 
 Built with **native macOS UI components**: SwiftUI
 [`MenuBarExtra`](https://developer.apple.com/documentation/swiftui/menubarextra)
@@ -19,7 +18,7 @@ Swift file (`AIUsageBar.swift`); no Xcode project.
 - **macOS 13+ (Ventura)** — `MenuBarExtra` and `Gauge` are macOS 13.0 APIs.
 - **Command Line Tools** (`xcode-select --install`) for `swiftc`.
 - The `ai-usagebar` engine binary on the Mac. Build it from this repo:
-  `cargo install --path ..` (lands in `~/.cargo/bin`) — see the
+  `cargo install --locked --path ..` (lands in `~/.cargo/bin`) — see the
   [main README](../README.md).
 - Run `claude` once so its OAuth creds are in the login **Keychain**; the engine
   reads them there automatically (no env vars).
@@ -47,9 +46,8 @@ Start at login: use the **Open at Login** item in the dropdown (native
 ./install-agent.sh         # installs a LaunchAgent (RunAtLoad)
 ```
 
-> Not code-signed with a Developer ID. It's a local binary you built yourself,
-> so Gatekeeper doesn't block it when launched from the terminal / LaunchAgent.
-> If macOS ever complains, right-click the app in Finder → **Open** once.
+> This build uses an ad-hoc signature. If Gatekeeper raises an alert, stop and
+> verify the source and build environment before trying to launch the app again.
 
 ## Configuration
 
@@ -64,11 +62,18 @@ defaults write org.thenets.ai-usagebar-macos interval  -int  60
 
 | Key | Default | Notes |
 |---|---|---|
-| `showSession` / `showWeekly` / `showSonnet` / `showExtra` | on / on / on / off | which windows appear as gauges |
+| `showWeekly` / `showSonnet` / `showExtra` | on / on / off | which windows appear as gauges |
 | `colorLow` / `colorMid` / `colorHigh` / `colorCritical` | One Dark | gauge tint per severity (≥90 / ≥75 / ≥50 / else) |
 | `interval` | 30 | refresh seconds (5–3600) |
-| `vendor` | anthropic | only Anthropic has the 5h + weekly windows |
-| `binaryPath` | auto | empty = `~/.cargo/bin`, Homebrew, then `PATH` |
+| `binaryPath` | auto | empty = `~/.cargo/bin`, `/opt/homebrew/bin`, then `/usr/local/bin` |
+
+Set `binaryPath` to an absolute path to a trusted `ai-usagebar` executable
+for a custom install location. The executable and directories in its path
+(including symlink targets) must be owned by you or root and must have group
+and other write permissions disabled. The app also rejects ACL entries that
+grant permission to modify the executable or route to it. An invalid configured
+path produces an error in the menu bar. **Open TUI** uses the same search directories for
+`ai-usagebar-tui`.
 
 The menu-bar label is a system SF Symbol + text, so it adapts to a light or dark
 menu bar automatically; the configurable colors tint the gauge fills in the
@@ -76,9 +81,29 @@ dropdown.
 
 ## How it works
 
-Runs `ai-usagebar --vendor <v> --format '{plan};;{session_pct};;…'`, parses the
-JSON (`{text, …}`), and renders each usage window as a native SwiftUI `Gauge`
+Runs `ai-usagebar --vendor <v> --json`, parses the
+JSON snapshot, and renders each usage window as a native SwiftUI `Gauge`
 (`.accessoryLinearCapacity`) tinted by severity. The subprocess runs **off the
 main thread** (`DispatchQueue.global` → back to `@MainActor` for UI), so the UI
 never blocks. The app is a `MenuBarExtra` scene with
 `.setActivationPolicy(.accessory)` — a menu-bar agent with no Dock icon.
+
+The two providers poll concurrently. A failed poll clears the affected
+provider. After sign-out or an account change, the next poll checks the
+credential source. The app only shows stale data if the engine confirms the
+session and the cached usage is less than two minutes old. Replacing the
+engine clears both readings. Update the engine and the menu bar together
+for the full set of checks.
+
+## Swift security regression checks
+
+From `macos/`, compile and run the local fixture checks. The test entry point
+does not open the menu bar app, contact APIs, or read usage credentials.
+
+```bash
+scratch=$(mktemp -d "$PWD/.security-checks.XXXXXXXX")
+swiftc -parse-as-library -D SECURITY_TESTS AIUsageBar.swift Tests/SecurityChecks.swift -o "$scratch/security-checks"
+"$scratch/security-checks" "$scratch"
+rm "$scratch/security-checks"
+rmdir "$scratch"
+```

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use reqwest::Client;
 
 use crate::cache::DEFAULT_TTL;
@@ -32,7 +32,7 @@ pub struct ReadyTab {
     /// Snapshotted once at TabState build time so the rendered "Updated …"
     /// timestamp stays stable across redraws instead of drifting with the
     /// passing wall clock.
-    pub fetched_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub fetched_at: Option<Timestamp>,
 }
 
 #[derive(Debug)]
@@ -41,7 +41,7 @@ pub struct App {
     pub active: usize,
     pub tabs: Vec<TabState>,
     pub theme: Theme,
-    pub last_refresh: chrono::DateTime<chrono::Utc>,
+    pub last_refresh: Timestamp,
     pub quit: bool,
     /// When `Some`, the Settings overlay is open and consuming key events.
     pub settings: Option<crate::tui::settings::SettingsState>,
@@ -66,7 +66,7 @@ impl App {
             active: 0,
             tabs: vec![TabState::Loading; n],
             theme,
-            last_refresh: Utc::now(),
+            last_refresh: Timestamp::now(),
             quit: false,
             settings: None,
         }
@@ -112,12 +112,10 @@ pub async fn refresh_one(client: &Client, config: &Config, vendor: VendorId) -> 
         Ok(outcome) => {
             // Resolve the cache age (a duration from "now" at fetch time) into an
             // absolute instant ONCE. Without this, sections_for would recompute
-            // `Utc::now() - cache_age` on every draw and the displayed time would
+            // `Timestamp::now() - cache_age` on every draw and the displayed time would
             // tick upward in real time instead of holding at the last refresh.
-            let now = Utc::now();
-            let fetched_at = outcome
-                .cache_age
-                .map(|age| now - chrono::Duration::from_std(age).unwrap_or_default());
+            let now = Timestamp::now();
+            let fetched_at = outcome.cache_age.and_then(|age| now.checked_sub(age).ok());
             TabState::Ready(Box::new(ReadyTab {
                 snapshot: outcome.snapshot,
                 stale: outcome.stale,
@@ -141,14 +139,19 @@ async fn build_outcome(
                 .anthropic
                 .credentials_path
                 .clone()
-                .unwrap_or_else(|| crate::anthropic::creds::default_path().unwrap_or_default());
+                .map_or_else(crate::anthropic::creds::default_path, Ok)?;
+            let cache = cache.for_credentials(
+                &creds_path,
+                cfg!(target_os = "macos") && creds_path == crate::anthropic::creds::default_path()?,
+            )?;
             let endpoints = crate::anthropic::fetch::Endpoints::default();
-            let outcome = crate::anthropic::fetch_snapshot(
+            let outcome = crate::anthropic::fetch::fetch_snapshot_with_policy(
                 client,
                 &creds_path,
                 &cache,
                 &endpoints,
                 DEFAULT_TTL,
+                config.anthropic.allow_token_refresh,
             )
             .await?;
             Ok(crate::vendor::VendorOutcome {
@@ -201,11 +204,18 @@ async fn build_outcome(
                 .openai
                 .codex_auth_path
                 .clone()
-                .unwrap_or_else(|| crate::openai::creds::default_path().unwrap_or_default());
+                .map_or_else(crate::openai::creds::default_path, Ok)?;
+            let cache = cache.for_credentials(&creds_path, false)?;
             let endpoints = crate::openai::fetch::Endpoints::default();
-            let outcome =
-                crate::openai::fetch_snapshot(client, &creds_path, &cache, &endpoints, DEFAULT_TTL)
-                    .await?;
+            let outcome = crate::openai::fetch::fetch_snapshot_with_policy(
+                client,
+                &creds_path,
+                &cache,
+                &endpoints,
+                DEFAULT_TTL,
+                config.openai.allow_token_refresh,
+            )
+            .await?;
             Ok(outcome.into())
         }
         VendorId::Opencode => {

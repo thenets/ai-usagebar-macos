@@ -10,7 +10,7 @@
 //! Both are computed in one shot and returned as a `Pacing` struct so the
 //! caller can pick whichever placeholder it needs without re-running the math.
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 /// Default tolerance band (in percentage points) for the ratio-based pacing
 /// icon. Mirrors claudebar's default `PACE_TOLERANCE=5`.
@@ -81,37 +81,37 @@ impl Pacing {
 /// percentage points (e.g. `5` for ±5%).
 pub fn calc(
     usage_pct: i32,
-    reset: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-    window: chrono::Duration,
+    reset: Option<Timestamp>,
+    now: Timestamp,
+    window: SignedDuration,
     tolerance: u32,
 ) -> Pacing {
     let Some(reset) = reset else {
         return Pacing::neutral();
     };
-    if window.num_seconds() <= 0 {
+    let total = window.as_nanos();
+    if total <= 0 {
         return Pacing::neutral();
     }
 
-    let remaining = reset.signed_duration_since(now).num_seconds();
-    let total = window.num_seconds();
-    let mut elapsed_pct = (((total - remaining) * 100) / total) as i32;
-    elapsed_pct = elapsed_pct.clamp(0, 100);
+    let remaining = reset.duration_since(now).as_nanos();
+    let elapsed = (total - remaining).clamp(0, total);
+    let elapsed_pct = ((elapsed * 100) / total) as i32;
 
     // Point-based delta and label.
-    let delta = usage_pct - elapsed_pct;
+    let delta = usage_pct.saturating_sub(elapsed_pct);
     let (point_pace, point_label) = if delta > 0 {
         (Pace::Ahead, format!("{delta}pts ahead"))
     } else if delta < 0 {
-        (Pace::Under, format!("{}pts under", -delta))
+        (Pace::Under, format!("{}pts under", delta.unsigned_abs()))
     } else {
         (Pace::OnTrack, "on track".to_string())
     };
 
     // Ratio-based icon and label (only meaningful once any time has elapsed).
     let (ratio_pace, ratio_label) = if elapsed_pct > 0 {
-        let pacing_x100 = (usage_pct * 100) / elapsed_pct;
-        let tol = tolerance as i32;
+        let pacing_x100 = (i64::from(usage_pct) * 100) / i64::from(elapsed_pct);
+        let tol = i64::from(tolerance);
         if pacing_x100 > 100 + tol {
             let dev = (pacing_x100 - 100).min(999);
             (Pace::Ahead, format!("{dev}% ahead"))
@@ -164,13 +164,15 @@ pub fn pace_severity(delta: i32) -> PaceSeverity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::{civil::datetime, tz::TimeZone};
 
-    fn at(h: u32, m: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 5, 23, h, m, 0).unwrap()
+    fn at(h: i8, m: i8) -> Timestamp {
+        TimeZone::UTC
+            .to_timestamp(datetime(2026, 5, 23, h, m, 0, 0))
+            .unwrap()
     }
 
-    const FIVE_H: chrono::Duration = chrono::Duration::hours(5);
+    const FIVE_H: SignedDuration = SignedDuration::from_hours(5);
 
     #[test]
     fn missing_reset_returns_neutral() {
@@ -180,7 +182,7 @@ mod tests {
 
     #[test]
     fn zero_window_returns_neutral() {
-        let p = calc(50, Some(at(12, 0)), at(12, 0), chrono::Duration::zero(), 5);
+        let p = calc(50, Some(at(12, 0)), at(12, 0), SignedDuration::ZERO, 5);
         assert_eq!(p, Pacing::neutral());
     }
 
@@ -189,7 +191,7 @@ mod tests {
         // Reset is 6h away but window is 5h → "remaining > total" → negative
         // elapsed → clamped to 0.
         let now = at(12, 0);
-        let reset = now + chrono::Duration::hours(6);
+        let reset = now + SignedDuration::from_hours(6);
         let p = calc(10, Some(reset), now, FIVE_H, 5);
         assert_eq!(p.elapsed_pct, 0);
     }
@@ -197,16 +199,47 @@ mod tests {
     #[test]
     fn elapsed_clamps_to_hundred_when_past_reset() {
         let now = at(12, 0);
-        let reset = now - chrono::Duration::hours(1);
+        let reset = now - SignedDuration::from_hours(1);
         let p = calc(50, Some(reset), now, FIVE_H, 5);
         assert_eq!(p.elapsed_pct, 100);
+    }
+
+    #[test]
+    fn fractional_window_tracks_elapsed_and_overdue_time() {
+        let now = at(12, 0);
+        let window = SignedDuration::from_millis(800);
+        let remaining = SignedDuration::from_millis(200);
+        let active = calc(75, Some(now + remaining), now, window, 5);
+        let overdue = calc(75, Some(now - remaining), now, window, 5);
+        assert_eq!(active.elapsed_pct, 75);
+        assert_eq!(active.ratio_pace, Pace::OnTrack);
+        assert_eq!(overdue.elapsed_pct, 100);
+    }
+
+    #[test]
+    fn extreme_window_and_usage_do_not_overflow() {
+        let p = calc(
+            i32::MIN,
+            Some(Timestamp::MIN),
+            Timestamp::MAX,
+            SignedDuration::MAX,
+            5,
+        );
+        assert_eq!(p.elapsed_pct, 100);
+        assert_eq!(p.delta, i32::MIN);
+        assert_eq!(p.point_label, "2147483648pts under");
+        assert_eq!(p.ratio_label, "999% under");
+
+        let p = calc(i32::MAX, Some(at(12, 0)), at(12, 0), FIVE_H, u32::MAX);
+        assert_eq!(p.point_label, "2147483547pts ahead");
+        assert_eq!(p.ratio_pace, Pace::OnTrack);
     }
 
     #[test]
     fn perfectly_even_pacing_is_on_track() {
         // 50% elapsed, 50% usage → both metrics on track.
         let now = at(12, 0);
-        let reset = now + chrono::Duration::minutes(150); // 2.5h remain of 5h
+        let reset = now + SignedDuration::from_mins(150); // 2.5h remain of 5h
         let p = calc(50, Some(reset), now, FIVE_H, DEFAULT_TOLERANCE);
         assert_eq!(p.elapsed_pct, 50);
         assert_eq!(p.delta, 0);
@@ -220,7 +253,7 @@ mod tests {
     fn ahead_of_pace_above_tolerance() {
         // 50% elapsed, 70% usage → delta 20, ratio 140% → "40% ahead".
         let now = at(12, 0);
-        let reset = now + chrono::Duration::minutes(150);
+        let reset = now + SignedDuration::from_mins(150);
         let p = calc(70, Some(reset), now, FIVE_H, 5);
         assert_eq!(p.delta, 20);
         assert_eq!(p.point_pace, Pace::Ahead);
@@ -233,7 +266,7 @@ mod tests {
     fn under_pace_below_tolerance() {
         // 50% elapsed, 30% usage → delta -20, ratio 60% → "40% under".
         let now = at(12, 0);
-        let reset = now + chrono::Duration::minutes(150);
+        let reset = now + SignedDuration::from_mins(150);
         let p = calc(30, Some(reset), now, FIVE_H, 5);
         assert_eq!(p.delta, -20);
         assert_eq!(p.point_pace, Pace::Under);
@@ -247,7 +280,7 @@ mod tests {
         // 50% elapsed, 52% usage → ratio 104% (within ±5) → on track,
         // BUT point delta is 2 → point_pace = Ahead, point_label "2pts ahead".
         let now = at(12, 0);
-        let reset = now + chrono::Duration::minutes(150);
+        let reset = now + SignedDuration::from_mins(150);
         let p = calc(52, Some(reset), now, FIVE_H, DEFAULT_TOLERANCE);
         assert_eq!(p.ratio_pace, Pace::OnTrack);
         assert_eq!(p.ratio_label, "on track");
@@ -259,7 +292,7 @@ mod tests {
     fn ratio_clamps_at_999() {
         // 1% elapsed, 60% usage → pacing_x100 = 6000, dev = 5900 → clamped to 999.
         let now = at(12, 0);
-        let reset = now + chrono::Duration::minutes(297); // ~99% remaining → 1% elapsed
+        let reset = now + SignedDuration::from_mins(297); // ~99% remaining → 1% elapsed
         let p = calc(60, Some(reset), now, FIVE_H, 5);
         assert_eq!(p.elapsed_pct, 1);
         assert_eq!(p.ratio_label, "999% ahead");

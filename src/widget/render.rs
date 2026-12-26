@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::anthropic::fetch::FetchOutcome;
 use crate::countdown;
@@ -32,7 +32,7 @@ pub struct RenderInput<'a> {
     pub pace_tolerance: u32,
     pub format_pace_color: bool,
     pub tooltip_pace_pts: bool,
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
 }
 
 /// Compose the full Waybar output for an Anthropic snapshot.
@@ -579,32 +579,37 @@ mod tests {
     use super::*;
     use crate::anthropic::fetch::FetchOutcome;
     use crate::usage::{AnthropicSnapshot, Cents, ExtraUsage, ModelQuota, UsageWindow};
-    use chrono::TimeZone;
 
-    fn now() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 5, 23, 12, 0, 0).unwrap()
+    fn now() -> Timestamp {
+        "2026-05-23T12:00:00Z".parse::<Timestamp>().unwrap()
     }
 
     fn sample_outcome() -> FetchOutcome {
         let session = UsageWindow {
             utilization_pct: 62,
-            resets_at: Some(now() + chrono::Duration::minutes(90)),
-            window_duration: chrono::Duration::hours(5),
+            resets_at: Some(now() + jiff::SignedDuration::from_mins(90)),
+            window_duration: jiff::SignedDuration::from_hours(5),
         };
         let weekly = UsageWindow {
             utilization_pct: 27,
-            resets_at: Some(now() + chrono::Duration::days(4) + chrono::Duration::hours(1)),
-            window_duration: chrono::Duration::days(7),
+            resets_at: Some(
+                now()
+                    + jiff::SignedDuration::from_hours(24 * 4)
+                    + jiff::SignedDuration::from_hours(1),
+            ),
+            window_duration: jiff::SignedDuration::from_hours(24 * 7),
         };
         let sonnet = UsageWindow {
             utilization_pct: 4,
-            resets_at: Some(now() + chrono::Duration::hours(2) + chrono::Duration::minutes(24)),
-            window_duration: chrono::Duration::days(7),
+            resets_at: Some(
+                now() + jiff::SignedDuration::from_hours(2) + jiff::SignedDuration::from_mins(24),
+            ),
+            window_duration: jiff::SignedDuration::from_hours(24 * 7),
         };
         let fable = UsageWindow {
             utilization_pct: 52,
-            resets_at: Some(now() + chrono::Duration::days(3)),
-            window_duration: chrono::Duration::days(7),
+            resets_at: Some(now() + jiff::SignedDuration::from_hours(24 * 3)),
+            window_duration: jiff::SignedDuration::from_hours(24 * 7),
         };
         let snap = AnthropicSnapshot {
             plan: "Max 5x".into(),
@@ -616,6 +621,7 @@ mod tests {
                 name: "Fable".into(),
                 window: fable,
             }],
+            weekly_breakdown: Vec::new(),
             extra: Some(ExtraUsage {
                 limit: Cents(5000),
                 spent: Cents(250),

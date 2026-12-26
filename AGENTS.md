@@ -25,7 +25,7 @@ pkill -f "ai-usagebar-menubar" && sleep 1 && open "/Applications/AI Usage Bar.ap
 
 ## Individual steps
 
-- Install Rust engine: `cargo install --path .`
+- Install Rust engine: `cargo install --locked --path .`
 - Build + bundle .app: `cd macos && ./bundle.sh`
 - Deploy .app: `cp -R "macos/AI Usage Bar.app" /Applications/`
 - Install LaunchAgent: `cd macos && ./install-agent.sh`
@@ -33,7 +33,7 @@ pkill -f "ai-usagebar-menubar" && sleep 1 && open "/Applications/AI Usage Bar.ap
 ## Build & run
 
 ```bash
-cargo install --path .                 # build + install the engine (ai-usagebar, ai-usagebar-tui)
+cargo install --locked --path .                 # build + install the engine (ai-usagebar, ai-usagebar-tui)
 cd macos && ./build.sh                 # build the native app  → ai-usagebar-menubar
 cd macos && ./bundle.sh                # package "AI Usage Bar.app" (icon, Info.plist, ad-hoc signed)
 ```
@@ -83,7 +83,7 @@ cd macos && ./bundle.sh                # package "AI Usage Bar.app" (icon, Info.
   `src/deepseek/`, `src/opencode/` — per-vendor types + fetch + render.
 - `src/opencode/creds.rs` — OpenCode Go key lookup: env → config → OpenCode
   2's SQLite `credential` table (via `/usr/bin/sqlite3`) → legacy `auth.json`.
-- `src/anthropic/keychain.rs` — macOS `security(1)` fallback when
+- `src/anthropic/keychain.rs` — native macOS Security.framework fallback when
   `~/.claude/.credentials.json` is absent (Claude Code stores the OAuth blob in
   the login Keychain). `#[cfg(target_os = "macos")]`.
 - `src/cache.rs` — atomic per-vendor cache writes + flock, plus cross-platform
@@ -105,7 +105,7 @@ capture the actual response, update the matching `types.rs` in
 ## Gate before committing
 
 ```bash
-cargo test                                  # unit + integration
-cargo clippy --all-targets -- -D warnings   # clean
+cargo test --locked                         # unit + integration
+cargo clippy --locked --all-targets -- -D warnings   # clean
 cd macos && ./build.sh                      # the app still compiles
 ```

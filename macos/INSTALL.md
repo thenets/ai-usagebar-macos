@@ -25,7 +25,7 @@ cd ai-usagebar-macos
 ### 2. Build & install the usage engine (self-contained, from this repo)
 
 ```bash
-cargo install --path .                     # installs ai-usagebar + ai-usagebar-tui to ~/.cargo/bin
+cargo install --locked --path .                     # installs ai-usagebar + ai-usagebar-tui to ~/.cargo/bin
 ai-usagebar --vendor anthropic --pretty    # quick smoke test — should print your usage
 ```
 
@@ -48,9 +48,8 @@ cd macos
 ./ai-usagebar-menubar &
 ```
 
-It appears in the menu bar next to the clock (no Dock icon), showing the 5-hour
-percentage and time-to-reset (e.g. `42% · 3h 51m`). Click it for the per-window
-dropdown (Session / Weekly / Sonnet / Extra).
+It appears in the menu bar next to the clock (no Dock icon), showing weekly
+usage percentages. Click it for gauges and reset countdowns.
 
 ### 6. Start automatically at login
 
@@ -60,9 +59,7 @@ Two options:
   in the dropdown (native Login Item via `SMAppService`):
 
   ```bash
-  ./bundle.sh
-  cp -R "AI Usage Bar.app" /Applications/
-  open "/Applications/AI Usage Bar.app"     # then click "Open at Login"
+  ./install.sh    # rebuild, verify and deploy, then choose Open at Login
   ```
 
 - **LaunchAgent** — for the raw binary:
@@ -73,11 +70,13 @@ Two options:
 
   This installs a LaunchAgent at
   `~/Library/LaunchAgents/org.thenets.ai-usagebar-macos.plist` with `RunAtLoad`.
+  The agent runs a copy of the menubar binary from
+  `~/Library/Application Support/org.thenets.ai-usagebar-macos/`.
 
 ### 7. Verify it's running
 
 ```bash
-launchctl list | grep ai-usagebar          # shows the agent (if using LaunchAgent)
+launchctl print "gui/$(id -u)/org.thenets.ai-usagebar-macos"   # if using LaunchAgent
 pgrep -lf ai-usagebar-menubar               # shows the process
 ```
 
@@ -87,18 +86,18 @@ pgrep -lf ai-usagebar-menubar               # shows the process
 
 ```bash
 git pull
-cargo install --path .                      # rebuild the engine if it changed
+cargo install --locked --path .                      # rebuild the engine if it changed
 cd macos && ./build.sh                      # rebuild the app
 # restart it (LaunchAgent users):
-launchctl unload ~/Library/LaunchAgents/org.thenets.ai-usagebar-macos.plist
-launchctl load   ~/Library/LaunchAgents/org.thenets.ai-usagebar-macos.plist
+./install-agent.sh
 ```
 
 **Stop / uninstall the auto-start**
 
 ```bash
-launchctl unload ~/Library/LaunchAgents/org.thenets.ai-usagebar-macos.plist
+launchctl bootout "gui/$(id -u)/org.thenets.ai-usagebar-macos"
 rm ~/Library/LaunchAgents/org.thenets.ai-usagebar-macos.plist
+rm "$HOME/Library/Application Support/org.thenets.ai-usagebar-macos/ai-usagebar-menubar"
 ```
 
 **Change settings** — settings persist in `UserDefaults` and apply live:
@@ -115,8 +114,8 @@ See the settings table in [README.md](README.md#configuration).
 | Symptom | Fix |
 |---|---|
 | `swiftc: command not found` | `xcode-select --install`, then re-run `./build.sh` |
-| Menu bar shows `⚠` | the engine wasn't found — `cargo install --path ..` from the repo root, or set `binaryPath`; it's searched in `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, then `PATH` |
+| Menu bar shows `⚠` | run `cargo install --locked --path .` from the repo root or set an absolute `binaryPath` in Settings. Check the [executable ownership and permissions](README.md#configuration) if the file already exists. |
 | Menu bar shows `…` and never updates | run `claude` once so creds exist; test with `ai-usagebar --vendor anthropic --pretty` |
-| macOS blocks the app (Gatekeeper) | it's your own local build — launching from Terminal / LaunchAgent is fine; if Finder blocks it, right-click → **Open** once |
+| macOS blocks the app (Gatekeeper) | Stop and verify the source and build environment. Keep Gatekeeper enabled. |
 | `'main' attribute cannot be used…` at build | you dropped the `-parse-as-library` flag; use `./build.sh`, which passes it |
 | Gauge colors look off | tune the severity colors via `defaults write` (they apply live) |

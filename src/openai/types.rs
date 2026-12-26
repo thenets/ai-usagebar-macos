@@ -17,6 +17,7 @@
 //! }
 //! ```
 
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 
 use crate::usage::{OpenAiCredits, OpenAiSnapshot, OpenAiSource, UsageWindow};
@@ -111,12 +112,26 @@ impl UsageResponse {
         let plan = format!("ChatGPT {}", capitalize(plan_type));
 
         let rl = self.rate_limit.unwrap_or_default();
-        let session = window_or_default(rl.primary_window, chrono::Duration::hours(5));
-        let weekly = window_or_default(rl.secondary_window, chrono::Duration::days(7));
+        // Weekly-only accounts put the seven-day quota in primary_window.
+        // Prefer explicit durations and preserve positional fallback for older responses.
+        let (mut session, mut weekly) = (None, None);
+        for (primary, window) in [(true, rl.primary_window), (false, rl.secondary_window)] {
+            let Some(w) = window else { continue };
+            let is_weekly = match w.limit_window_seconds {
+                604800 => true,
+                18000 => false,
+                _ => !primary,
+            };
+            if is_weekly {
+                weekly = Some(to_window(&w, SignedDuration::from_hours(7 * 24)));
+            } else {
+                session = Some(to_window(&w, SignedDuration::from_hours(5)));
+            }
+        }
         let code_review = self
             .code_review_rate_limit
             .and_then(|c| c.primary_window)
-            .map(|w| to_window(&w, chrono::Duration::days(7)));
+            .map(|w| to_window(&w, SignedDuration::from_hours(7 * 24)));
 
         let credits = self.credits.map(|c| OpenAiCredits {
             balance: c.balance,
@@ -137,31 +152,24 @@ impl UsageResponse {
     }
 }
 
-fn window_or_default(w: Option<Window>, default_dur: chrono::Duration) -> UsageWindow {
-    let Some(w) = w else {
-        return UsageWindow {
-            utilization_pct: 0,
-            resets_at: None,
-            window_duration: default_dur,
-        };
-    };
-    to_window(&w, default_dur)
-}
-
-fn to_window(w: &Window, default_dur: chrono::Duration) -> UsageWindow {
-    let dur = if w.limit_window_seconds > 0 {
-        chrono::Duration::seconds(w.limit_window_seconds)
+fn to_window(w: &Window, default_dur: SignedDuration) -> UsageWindow {
+    // Keep quota lengths within the range previously accepted in milliseconds.
+    const MAX_WINDOW_SECONDS: i64 = i64::MAX / 1_000;
+    let dur = if (1..=MAX_WINDOW_SECONDS).contains(&w.limit_window_seconds) {
+        SignedDuration::from_secs(w.limit_window_seconds)
     } else {
         default_dur
     };
     let resets_at = match w.reset_at {
-        Some(secs) => chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0),
-        None => w
-            .reset_after_seconds
-            .map(|s| chrono::Utc::now() + chrono::Duration::seconds(s)),
+        Some(secs) => Timestamp::from_second(secs).ok(),
+        None => w.reset_after_seconds.and_then(|s| {
+            Timestamp::now()
+                .checked_add(SignedDuration::from_secs(s))
+                .ok()
+        }),
     };
     UsageWindow {
-        utilization_pct: (w.used_percent as i32).clamp(0, 100),
+        utilization_pct: w.used_percent.clamp(0, 100) as i32,
         resets_at,
         window_duration: dur,
     }
@@ -211,23 +219,46 @@ mod tests {
         let r: UsageResponse = serde_json::from_str(REAL).unwrap();
         let s = r.into_snapshot(None);
         assert_eq!(s.plan, "ChatGPT Plus");
-        assert_eq!(s.session.utilization_pct, 1);
-        assert_eq!(s.weekly.utilization_pct, 0);
-        assert_eq!(s.session.window_duration, chrono::Duration::hours(5));
-        assert_eq!(s.weekly.window_duration, chrono::Duration::days(7));
-        assert!(s.session.resets_at.is_some());
+        assert_eq!(s.session.as_ref().unwrap().utilization_pct, 1);
+        assert_eq!(s.weekly.as_ref().unwrap().utilization_pct, 0);
+        assert_eq!(
+            s.session.as_ref().unwrap().window_duration,
+            SignedDuration::from_hours(5)
+        );
+        assert_eq!(
+            s.weekly.as_ref().unwrap().window_duration,
+            SignedDuration::from_hours(7 * 24)
+        );
+        assert!(s.session.as_ref().unwrap().resets_at.is_some());
         assert!(s.code_review.is_none());
         assert!(s.credits.is_none());
         assert!(matches!(s.source, OpenAiSource::CodexOauth));
     }
 
     #[test]
-    fn missing_rate_limit_yields_neutral() {
+    fn missing_rate_limit_has_no_windows() {
         let r: UsageResponse = serde_json::from_str(r#"{"plan_type":"pro"}"#).unwrap();
         let s = r.into_snapshot(None);
         assert_eq!(s.plan, "ChatGPT Pro");
-        assert_eq!(s.session.utilization_pct, 0);
-        assert_eq!(s.weekly.utilization_pct, 0);
+        assert!(s.session.is_none());
+        assert!(s.weekly.is_none());
+    }
+
+    #[test]
+    fn weekly_only_primary_keeps_usage_and_reset_together() {
+        let response: UsageResponse = serde_json::from_str(
+            r#"{"rate_limit":{
+            "primary_window":{"used_percent":6,"limit_window_seconds":604800,"reset_at":1797779461},
+            "secondary_window":null
+        }}"#,
+        )
+        .unwrap();
+        let snapshot = response.into_snapshot(None);
+        assert!(snapshot.session.is_none());
+        let weekly = snapshot.weekly.unwrap();
+        assert_eq!(weekly.utilization_pct, 6);
+        assert_eq!(weekly.window_duration, SignedDuration::from_hours(7 * 24));
+        assert_eq!(weekly.resets_at.unwrap().as_second(), 1797779461);
     }
 
     #[test]
@@ -260,7 +291,7 @@ mod tests {
             r#"{"rate_limit":{"primary_window":{"used_percent":250,"limit_window_seconds":1}}}"#;
         let r: UsageResponse = serde_json::from_str(body).unwrap();
         let s = r.into_snapshot(None);
-        assert_eq!(s.session.utilization_pct, 100);
+        assert_eq!(s.session.as_ref().unwrap().utilization_pct, 100);
     }
 
     #[test]
@@ -271,6 +302,25 @@ mod tests {
     }
 
     #[test]
+    fn extreme_window_values_use_safe_defaults() {
+        let body = r#"{"rate_limit":{
+            "primary_window":{"used_percent":9223372036854775807,
+                "limit_window_seconds":9223372036854775807,"reset_at":9223372036854775807},
+            "secondary_window":{"limit_window_seconds":-9223372036854775808,
+                "reset_after_seconds":-9223372036854775808}
+        }}"#;
+        let response: UsageResponse = serde_json::from_str(body).unwrap();
+        let snapshot = response.into_snapshot(None);
+        let session = snapshot.session.unwrap();
+        let weekly = snapshot.weekly.unwrap();
+        assert_eq!(session.utilization_pct, 100);
+        assert_eq!(session.window_duration, SignedDuration::from_hours(5));
+        assert_eq!(weekly.window_duration, SignedDuration::from_hours(7 * 24));
+        assert!(session.resets_at.is_none());
+        assert!(weekly.resets_at.is_none());
+    }
+
+    #[test]
     fn missing_reset_at_falls_back_to_after_seconds() {
         let body = r#"{"rate_limit":{"primary_window":{
             "used_percent":50,"limit_window_seconds":1000,"reset_after_seconds":500
@@ -278,9 +328,9 @@ mod tests {
         let r: UsageResponse = serde_json::from_str(body).unwrap();
         let s = r.into_snapshot(None);
         // The reset should be ~500s from now (within tolerance).
-        let now = chrono::Utc::now();
-        let reset = s.session.resets_at.unwrap();
-        let delta = reset.signed_duration_since(now).num_seconds();
+        let now = Timestamp::now();
+        let reset = s.session.as_ref().unwrap().resets_at.unwrap();
+        let delta = reset.duration_since(now).as_secs();
         assert!((400..=600).contains(&delta), "got delta={delta}");
     }
 }

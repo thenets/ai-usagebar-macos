@@ -3,38 +3,45 @@
 //! Mirrors claudebar:425-489. Notable details:
 //! - `client_id` is the public Claude CLI ID (not a secret).
 //! - Beta header `anthropic-beta: oauth-2025-04-20` is required.
-//! - `User-Agent: claude-cli/1.0` matches the CLI; some endpoints gate on it.
 //! - `expires_in` may arrive as float; we accept either.
 //! - The server sometimes returns a rotated `refresh_token`, sometimes not —
 //!   callers fall back to the old one when absent.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
+use crate::http::{USER_AGENT, read_body};
 
 pub const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub const BETA_HEADER: &str = "oauth-2025-04-20";
-pub const USER_AGENT: &str = "claude-cli/1.0";
 
 /// Refresh-window — refresh if the token expires within this many seconds.
 /// claudebar:99 `REFRESH_BUFFER=300`.
 pub const REFRESH_BUFFER_SECS: i64 = 300;
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct RefreshRequest<'a> {
     grant_type: &'a str,
     client_id: &'a str,
     refresh_token: &'a str,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RefreshResponse {
     pub access_token: String,
     #[serde(default)]
     pub refresh_token: Option<String>,
     #[serde(deserialize_with = "de_expires_in")]
     pub expires_in: u64,
+}
+
+impl fmt::Debug for RefreshResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefreshResponse").finish_non_exhaustive()
+    }
 }
 
 fn de_expires_in<'de, D>(d: D) -> std::result::Result<u64, D::Error>
@@ -76,50 +83,30 @@ pub async fn refresh(
         .header("User-Agent", USER_AGENT)
         .json(&req)
         .send()
-        .await?;
+        .await
+        .map_err(|_| AppError::Transport("Token refresh request failed".into()))?;
 
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(AppError::rate_limited(&resp));
+    }
     if !status.is_success() {
-        // claudebar tolerates three error-body shapes (claudebar:464-476):
-        //   {error_description: "..."}, {error: {message: "..."}}, {error: "..."}.
-        let msg = parse_error_body(&body).unwrap_or_else(|| {
-            if status.as_u16() < 500 {
-                "Refresh failed".into()
-            } else {
-                "Invalid refresh response".into()
-            }
-        });
         return Err(AppError::Http {
             status: status.as_u16(),
-            body: msg,
+            body: "Token refresh failed".into(),
         });
     }
-
-    serde_json::from_str(&body)
-        .map_err(|e| AppError::Schema(format!("token refresh response: {e}; body: {body}")))
-}
-
-/// Extract a human-readable error message from a non-2xx refresh body.
-///
-/// Tolerates three shapes claudebar handles at lines 467-472.
-pub fn parse_error_body(body: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    if let Some(s) = v.get("error_description").and_then(|x| x.as_str()) {
-        return Some(s.to_string());
+    let body = read_body(resp).await?;
+    let invalid_response = || AppError::Schema("Invalid token refresh response".into());
+    let mut refreshed: RefreshResponse =
+        serde_json::from_slice(&body).map_err(|_| invalid_response())?;
+    if refreshed.access_token.trim().is_empty() {
+        return Err(invalid_response());
     }
-    if let Some(s) = v
-        .get("error")
-        .and_then(|e| e.get("message"))
-        .and_then(|x| x.as_str())
-    {
-        return Some(s.to_string());
-    }
-    if let Some(s) = v.get("error").and_then(|x| x.as_str()) {
-        return Some(s.to_string());
-    }
-    None
+    refreshed.refresh_token = refreshed
+        .refresh_token
+        .filter(|token| !token.trim().is_empty());
+    Ok(refreshed)
 }
 
 /// True when the token expires within the refresh buffer (or has already).
@@ -152,39 +139,7 @@ mod tests {
     fn can_refresh_false_for_empty_or_blank_token() {
         assert!(!can_refresh(""));
         assert!(!can_refresh("   "));
-        assert!(can_refresh("sk-ant-ort01-real-token"));
-    }
-
-    #[test]
-    fn parse_error_body_oauth_style() {
-        let s = r#"{"error":"invalid_grant","error_description":"Refresh token expired"}"#;
-        assert_eq!(
-            parse_error_body(s).as_deref(),
-            Some("Refresh token expired")
-        );
-    }
-
-    #[test]
-    fn parse_error_body_anthropic_object() {
-        let s = r#"{"error":{"type":"authentication_error","message":"Token invalid"}}"#;
-        assert_eq!(parse_error_body(s).as_deref(), Some("Token invalid"));
-    }
-
-    #[test]
-    fn parse_error_body_bare_string() {
-        let s = r#"{"error":"Something went wrong"}"#;
-        assert_eq!(parse_error_body(s).as_deref(), Some("Something went wrong"));
-    }
-
-    #[test]
-    fn parse_error_body_unrecognized_shape_returns_none() {
-        let s = r#"{"unknown":"shape"}"#;
-        assert!(parse_error_body(s).is_none());
-    }
-
-    #[test]
-    fn parse_error_body_invalid_json_returns_none() {
-        assert!(parse_error_body("not json").is_none());
+        assert!(can_refresh("nonempty-fixture"));
     }
 
     #[tokio::test]
@@ -207,6 +162,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp.access_token, "new-at");
+        assert!(!format!("{resp:?}").contains("new-at"));
         assert_eq!(resp.refresh_token.as_deref(), Some("new-rt"));
         assert_eq!(resp.expires_in, 3600);
         m.assert_async().await;
@@ -218,7 +174,7 @@ mod tests {
         server
             .mock("POST", "/v1/oauth/token")
             .with_status(200)
-            .with_body(r#"{"access_token":"new","expires_in":3600.0}"#)
+            .with_body(r#"{"access_token":"new","refresh_token":"  ","expires_in":3600.0}"#)
             .create_async()
             .await;
         let client = reqwest::Client::new();
@@ -230,12 +186,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_400_with_oauth_error_returns_http_with_description() {
+    async fn refresh_400_returns_http_with_fixed_message() {
         let mut server = mockito::Server::new_async().await;
         server
             .mock("POST", "/v1/oauth/token")
             .with_status(400)
-            .with_body(r#"{"error":"invalid_grant","error_description":"Refresh token expired"}"#)
+            .with_body(r#"{"error":"invalid_grant","error_description":"mock-secret-in-error"}"#)
             .create_async()
             .await;
         let client = reqwest::Client::new();
@@ -245,9 +201,49 @@ mod tests {
         match err {
             AppError::Http { status, body } => {
                 assert_eq!(status, 400);
-                assert_eq!(body, "Refresh token expired");
+                assert_eq!(body, "Token refresh failed");
             }
             other => panic!("expected Http error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_success_omits_token_from_error() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/v1/oauth/token")
+            .with_status(200)
+            .with_body(
+                r#"{"access_token":["mock-secret-in-malformed-response"],"expires_in":3600}"#,
+            )
+            .create_async()
+            .await;
+
+        let client = reqwest::Client::new();
+        let err = refresh(&client, &format!("{}/v1/oauth/token", server.url()), "x")
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, AppError::Schema(_)));
+        assert!(!format!("{err:?}").contains("mock-secret-in-malformed-response"));
+    }
+
+    #[tokio::test]
+    async fn blank_access_token_is_rejected() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/v1/oauth/token")
+            .with_status(200)
+            .with_body(r#"{"access_token":"  ","expires_in":3600}"#)
+            .create_async()
+            .await;
+
+        let err = refresh(
+            &reqwest::Client::new(),
+            &format!("{}/v1/oauth/token", server.url()),
+            "old",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Schema(_)));
     }
 }

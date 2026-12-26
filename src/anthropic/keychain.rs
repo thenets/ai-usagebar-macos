@@ -1,92 +1,354 @@
-//! macOS Keychain access for Claude Code OAuth credentials.
+//! Access Claude Code's generic-password item in the macOS login Keychain.
 //!
-//! On Linux the Claude CLI writes its OAuth state to
-//! `~/.claude/.credentials.json`. On macOS, recent Claude Code builds instead
-//! store the *same* `{ "claudeAiOauth": …, "mcpOAuth": … }` JSON as a generic
-//! password item in the login Keychain (service `Claude Code-credentials`), so
-//! the file never exists and a naive read fails with an I/O error.
-//!
-//! We shell out to the built-in `security(1)` tool rather than pulling in a
-//! macOS-only crate (`security-framework`) — it keeps the dependency tree and
-//! the Linux build untouched, and mirrors the project's "read what the CLI
-//! already wrote" philosophy.
+//! The item holds the same OAuth JSON as `~/.claude/.credentials.json`.
+//! Use Security.framework's file-based Keychain API so the payload stays in
+//! process memory and the existing item's access controls are preserved.
 
-use std::process::Command;
+use std::ffi::{c_char, c_void};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ptr::{null, null_mut};
 
 use crate::error::{AppError, Result};
 
-/// Generic-password *service* name Claude Code uses for the credentials blob.
-const SERVICE: &str = "Claude Code-credentials";
+const SERVICE: &[u8] = b"Claude Code-credentials";
+const ITEM_NOT_FOUND: i32 = -25300;
+const CREATION_DATE: u32 = u32::from_be_bytes(*b"cdat");
+const MODIFICATION_DATE: u32 = u32::from_be_bytes(*b"mdat");
 
-/// The Keychain item's *account* is the macOS short username. We match on it
-/// when updating so we touch exactly the item Claude Code created.
-fn account() -> String {
-    std::env::var("USER").unwrap_or_default()
+#[repr(C)]
+struct KeychainAttribute {
+    tag: u32,
+    length: u32,
+    data: *mut c_void,
 }
 
-/// Read the raw credentials JSON from the login Keychain.
-///
-/// Returns `Ok(None)` when no such item exists (so callers can fall through to
-/// the file path / a "run `claude`" error), and `Err` only on an unexpected
-/// `security` failure.
-pub fn read_raw() -> Result<Option<String>> {
-    let mut cmd = Command::new("/usr/bin/security");
-    cmd.args(["find-generic-password", "-s", SERVICE, "-w"]);
-    let acct = account();
-    if !acct.is_empty() {
-        cmd.args(["-a", &acct]);
+impl KeychainAttribute {
+    fn new(tag: u32) -> Self {
+        Self {
+            tag,
+            length: 0,
+            data: null_mut(),
+        }
     }
 
-    let out = cmd
-        .output()
-        .map_err(|e| AppError::Other(format!("could not run `security`: {e}")))?;
-
-    if !out.status.success() {
-        // `security` exits 44 (errSecItemNotFound) when the item is absent.
-        // Treat any non-success as "not in Keychain" — never a hard error,
-        // so the caller can still surface the friendlier file-missing message.
-        return Ok(None);
-    }
-
-    let value = String::from_utf8(out.stdout)
-        .map_err(|e| AppError::Other(format!("Keychain value was not UTF-8: {e}")))?;
-    let value = value.trim_end_matches('\n').to_string();
-    if value.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(value))
+    /// The attribute list must still own the buffer.
+    unsafe fn date_bytes(&self) -> Result<&[u8]> {
+        if !matches!(self.length, 15 | 16) || self.data.is_null() {
+            return Err(invalid_revision());
+        }
+        // SAFETY: The caller ensures the buffer is still live. The framework
+        // reported its size, and we read only the documented date format.
+        Ok(unsafe { std::slice::from_raw_parts(self.data.cast(), self.length as usize) })
     }
 }
 
-/// Persist updated credentials JSON back to the *same* Keychain item, so the
-/// widget and Claude Code keep sharing a single source of truth (mirroring how
-/// they share one file on Linux). `-U` updates the item in place if it exists.
-///
-/// Note: the JSON is passed as a `security` argument and is therefore briefly
-/// visible in this process's argv (e.g. to `ps`) on the user's own machine.
-/// `security` offers no stdin path for the password, and this runs only on the
-/// rare proactive token refresh, so we accept the local-only exposure of a
-/// secret that already lives in this user's Keychain.
-pub fn write_raw(json: &str) -> Result<()> {
-    let status = Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-s",
-            SERVICE,
-            "-a",
-            &account(),
-            "-w",
-            json,
-        ])
-        .status()
-        .map_err(|e| AppError::Other(format!("could not run `security`: {e}")))?;
+#[repr(C)]
+struct KeychainAttributeList {
+    count: u32,
+    attributes: *mut KeychainAttribute,
+}
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err(AppError::Other(
-            "failed to update Claude credentials in the macOS Keychain".into(),
-        ))
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn SecKeychainFindGenericPassword(
+        keychain_or_array: *const c_void,
+        service_len: u32,
+        service: *const c_char,
+        account_len: u32,
+        account: *const c_char,
+        password_len: *mut u32,
+        password: *mut *mut c_void,
+        item: *mut *mut c_void,
+    ) -> i32;
+
+    fn SecKeychainItemModifyAttributesAndData(
+        item: *mut c_void,
+        attributes: *const c_void,
+        password_len: u32,
+        password: *const c_void,
+    ) -> i32;
+
+    fn SecKeychainItemCopyContent(
+        item: *mut c_void,
+        item_class: *mut u32,
+        attributes: *mut KeychainAttributeList,
+        length: *mut u32,
+        data: *mut *mut c_void,
+    ) -> i32;
+
+    fn SecKeychainItemFreeContent(
+        attributes: *mut KeychainAttributeList,
+        password: *mut c_void,
+    ) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(object: *const c_void);
+}
+
+struct KeychainItem {
+    item: *mut c_void,
+    password: *mut c_void,
+    password_len: u32,
+}
+
+impl Drop for KeychainItem {
+    fn drop(&mut self) {
+        // SAFETY: These non-null outputs belong to us. Security.framework
+        // allocates the password buffer and returns a retained item reference.
+        unsafe {
+            if !self.password.is_null() {
+                SecKeychainItemFreeContent(null_mut(), self.password);
+            }
+            if !self.item.is_null() {
+                CFRelease(self.item);
+            }
+        }
+    }
+}
+
+impl KeychainItem {
+    fn find(account: &str, with_password: bool) -> Result<Option<Self>> {
+        if account.trim().is_empty() {
+            return Err(AppError::Credentials(
+                "A macOS Keychain account is required".into(),
+            ));
+        }
+        let account_len = u32::try_from(account.len())
+            .map_err(|_| AppError::Credentials("Invalid macOS Keychain account length".into()))?;
+        let mut item = null_mut();
+        let mut password = null_mut();
+        let mut password_len = 0;
+        let (length_out, password_out): (*mut u32, *mut *mut c_void) = if with_password {
+            (&mut password_len, &mut password)
+        } else {
+            (null_mut(), null_mut())
+        };
+
+        // SAFETY: The strings and outputs are live for the call. Passing a
+        // null Keychain searches the configured list, as the security CLI did.
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
+                null(),
+                SERVICE.len() as u32,
+                SERVICE.as_ptr().cast(),
+                account_len,
+                account.as_ptr().cast(),
+                length_out,
+                password_out,
+                &mut item,
+            )
+        };
+
+        if status == ITEM_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != 0 {
+            return Err(keychain_error("read", status));
+        }
+
+        let found = Self {
+            item,
+            password,
+            password_len,
+        };
+        if found.item.is_null() {
+            return Err(AppError::Credentials("Missing macOS Keychain item".into()));
+        }
+        Ok(Some(found))
+    }
+
+    fn raw(&self) -> Result<&str> {
+        if self.password.is_null() || self.password_len == 0 {
+            return Err(AppError::Credentials(
+                "Empty macOS Keychain credentials".into(),
+            ));
+        }
+        // SAFETY: Security.framework reported the size of the non-null
+        // buffer. The returned borrow cannot outlive the owning item.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.password.cast::<u8>(), self.password_len as usize)
+        };
+        std::str::from_utf8(bytes)
+            .map_err(|_| AppError::Credentials("macOS Keychain credentials must be UTF-8".into()))
+    }
+
+    fn write(&self, json: &str) -> Result<()> {
+        let len = u32::try_from(json.len()).map_err(|_| {
+            AppError::Credentials("macOS Keychain credentials are too large".into())
+        })?;
+        // SAFETY: The item reference and JSON bytes remain valid throughout
+        // the call. A null attributes argument leaves the metadata untouched.
+        let status = unsafe {
+            SecKeychainItemModifyAttributesAndData(self.item, null(), len, json.as_ptr().cast())
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(keychain_error("update", status))
+        }
+    }
+}
+
+fn keychain_error(operation: &str, status: i32) -> AppError {
+    AppError::Credentials(format!(
+        "Could not {operation} Claude credentials in the macOS Keychain (OSStatus {status})"
+    ))
+}
+
+pub(super) fn account() -> Result<String> {
+    std::env::var("USER")
+        .ok()
+        .filter(|account| !account.trim().is_empty())
+        .ok_or_else(|| AppError::Credentials("A macOS Keychain account is required".into()))
+}
+
+/// Return a cache revision for the exact account used by credential reads.
+/// File-based Keychain dates have second precision, so this is only a change hint.
+pub(crate) fn revision() -> Result<String> {
+    // Capture this before lookup. Two changes in the second we inspect could
+    // otherwise produce the same revision for two different sessions.
+    let started = jiff::Timestamp::now().as_second();
+    let account = account()?;
+    let item = KeychainItem::find(&account, false)?
+        .ok_or_else(|| keychain_error("inspect", ITEM_NOT_FOUND))?;
+    let mut attributes = [
+        KeychainAttribute::new(CREATION_DATE),
+        KeychainAttribute::new(MODIFICATION_DATE),
+    ];
+    let mut list = KeychainAttributeList {
+        count: attributes.len() as u32,
+        attributes: attributes.as_mut_ptr(),
+    };
+
+    // SAFETY: The retained item and mutable attribute list remain live.
+    // Both payload outputs are null, so the call requests only the dates.
+    let status = unsafe {
+        SecKeychainItemCopyContent(item.item, null_mut(), &mut list, null_mut(), null_mut())
+    };
+    if status != 0 {
+        return Err(keychain_error("inspect", status));
+    }
+
+    // SAFETY: The list owns both attribute buffers following a successful
+    // copy. Compute the token before freeing the buffers and keep no borrows.
+    let result = unsafe {
+        attributes[0].date_bytes().and_then(|creation| {
+            revision_before(&account, creation, attributes[1].date_bytes()?, started)
+        })
+    };
+    // SAFETY: Release the buffers allocated by the successful copy above.
+    unsafe { SecKeychainItemFreeContent(&mut list, null_mut()) };
+    result
+}
+
+fn invalid_revision() -> AppError {
+    AppError::Credentials("Invalid macOS Keychain revision metadata".into())
+}
+
+fn revision_before(
+    account: &str,
+    creation: &[u8],
+    modification: &[u8],
+    started: i64,
+) -> Result<String> {
+    fn parse_date(bytes: &[u8]) -> Result<jiff::civil::DateTime> {
+        let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+        let Some((b'Z', digits)) = bytes.split_last() else {
+            return Err(invalid_revision());
+        };
+        if digits.len() != 14 || !digits.iter().all(u8::is_ascii_digit) {
+            return Err(invalid_revision());
+        }
+        jiff::civil::DateTime::strptime("%Y%m%d%H%M%S", digits).map_err(|_| invalid_revision())
+    }
+
+    let creation = parse_date(creation)?;
+    let modification = parse_date(modification)?;
+    let latest = creation
+        .max(modification)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .map_err(|_| invalid_revision())?
+        .timestamp();
+    if latest.as_second() >= started {
+        return Err(AppError::Credentials(
+            "Keychain login changed recently. Retry on the next poll.".into(),
+        ));
+    }
+    let mut hash = DefaultHasher::new();
+    (SERVICE, account, creation, modification).hash(&mut hash);
+    Ok(format!("keychain-{:016x}", hash.finish()))
+}
+
+pub(super) fn read_raw(account: &str) -> Result<Option<String>> {
+    KeychainItem::find(account, true)?
+        .map(|item| item.raw().map(str::to_owned))
+        .transpose()
+}
+
+/// Modify the same item from which the existing JSON was read.
+pub(super) fn update_raw(account: &str, update: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+    let item = KeychainItem::find(account, true)?
+        .ok_or_else(|| keychain_error("update", ITEM_NOT_FOUND))?;
+    item.write(&update(item.raw()?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn revision_token(account: &str, creation: &[u8], modification: &[u8]) -> Result<String> {
+        revision_before(account, creation, modification, i64::MAX)
+    }
+
+    #[test]
+    fn keychain_requires_a_completed_second_before_reuse() {
+        let timestamp = b"20261222090807Z";
+        let start = "2026-12-22T09:08:07Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_second();
+        assert!(revision_before("test", timestamp, timestamp, start - 1).is_err());
+        assert!(revision_before("test", timestamp, timestamp, start).is_err());
+        assert!(revision_before("test", timestamp, timestamp, start + 1).is_ok());
+    }
+
+    #[test]
+    fn revision_token_changes_with_account_or_either_timestamp() {
+        let creation = b"20261222090807Z";
+        let modification = b"20261222101112Z";
+        let token = revision_token("first", creation, modification).unwrap();
+        assert_eq!(token.len(), "keychain-".len() + 16);
+        assert_eq!(
+            token,
+            revision_token("first", b"20261222090807Z\0", modification).unwrap()
+        );
+        assert_ne!(
+            token,
+            revision_token("second", creation, modification).unwrap()
+        );
+        assert_ne!(
+            token,
+            revision_token("first", b"20261222090808Z", modification).unwrap()
+        );
+        assert_ne!(
+            token,
+            revision_token("first", creation, b"20261222101113Z").unwrap()
+        );
+    }
+
+    #[test]
+    fn revision_token_rejects_missing_or_invalid_dates() {
+        let date = b"20261222090807Z";
+        for invalid in [
+            b"".as_slice(),
+            b"20261222090807",
+            b"20261322090807Z",
+            b"20261222xx0807Z",
+        ] {
+            assert!(revision_token("first", invalid, date).is_err());
+            assert!(revision_token("first", date, invalid).is_err());
+        }
     }
 }

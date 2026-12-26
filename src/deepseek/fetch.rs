@@ -43,6 +43,10 @@ pub async fn fetch_snapshot(
     cache.ensure_dir()?;
     let _lock = acquire_lock(&cache.lock_path(), LOCK_TIMEOUT)?;
 
+    cache.begin_api_session(api_key)?;
+    if let Some(delay) = cache.rate_limit_remaining() {
+        return rate_limited(cache, delay);
+    }
     if let Some(bytes) = cache.fresh_payload(cache_ttl)? {
         return Ok(reuse_cache(bytes, cache, false));
     }
@@ -58,7 +62,19 @@ pub async fn fetch_snapshot(
                 cache_age: Some(Duration::ZERO),
             })
         }
+        Err(AppError::RateLimited { retry_after }) => {
+            let delay = cache.record_rate_limit(retry_after)?;
+            rate_limited(cache, delay)
+        }
         Err(e) if e.is_transient() => fallback_silent(cache),
+        Err(
+            error @ AppError::Http {
+                status: 401 | 403, ..
+            },
+        ) => {
+            cache.discard_snapshot()?;
+            Err(error)
+        }
         Err(AppError::Http { status, body }) => {
             cache.mark_stale();
             cache.write_last_error(status, &body);
@@ -70,6 +86,13 @@ pub async fn fetch_snapshot(
             fallback_with_error(cache, Some((0, e.to_string())))
         }
     }
+}
+
+fn rate_limited(cache: &Cache, delay: Duration) -> Result<FetchOutcome> {
+    let bytes = cache.maybe_payload()?.ok_or(AppError::RateLimited {
+        retry_after: Some(delay),
+    })?;
+    Ok(reuse_cache(bytes, cache, true))
 }
 
 fn fallback_silent(cache: &Cache) -> Result<FetchOutcome> {
@@ -130,26 +153,17 @@ async fn fetch_live(
         HTTP_TIMEOUT,
         client
             .get(url)
-            .header("Authorization", format!("Bearer {api_key}"))
+            .bearer_auth(api_key)
             .header("Accept", "application/json")
             .send(),
     )
     .await
     .map_err(|_| AppError::Transport(format!("deepseek timeout: {url}")))??;
 
-    let status = resp.status();
-    let bytes = resp.bytes().await?;
-
-    if !status.is_success() {
-        let body = String::from_utf8_lossy(&bytes).chars().take(200).collect();
-        return Err(AppError::Http {
-            status: status.as_u16(),
-            body,
-        });
-    }
+    let bytes = crate::http::usage_body(resp).await?;
 
     let r: BalanceResponse = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::Schema(format!("deepseek balance response: {e}")))?;
+        .map_err(|_| AppError::Schema("Invalid deepseek usage response".into()))?;
     Ok(r.into_snapshot())
 }
 
@@ -201,7 +215,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_401_falls_back_to_cache() {
+    async fn http_401_discards_cached_usage() {
         let mut server = mockito::Server::new_async().await;
         server
             .mock("GET", "/user/balance")
@@ -211,6 +225,7 @@ mod tests {
             .await;
 
         let (_td, cache) = cache_fixture();
+        cache.begin_api_session("bad-key").unwrap();
         let seed = serde_json::json!({
             "is_available": true,
             "balance": 3.0,
@@ -231,10 +246,8 @@ mod tests {
             &endpoints,
             Duration::from_secs(0),
         )
-        .await
-        .unwrap();
-        assert!(out.stale);
-        assert!((out.snapshot.balance - 3.0).abs() < 1e-9);
-        assert_eq!(out.last_error.as_ref().map(|(c, _)| *c), Some(401));
+        .await;
+        assert!(matches!(out, Err(AppError::Http { status: 401, .. })));
+        assert!(!cache.payload_path().exists());
     }
 }

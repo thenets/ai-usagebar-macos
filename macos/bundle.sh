@@ -1,36 +1,41 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Package the menu bar app into a proper "AI Usage Bar.app" bundle — no Xcode.
 # The bundle can be dragged to /Applications and toggled from the app's own
 # "Open at Login" item (SMAppService) or System Settings › Login Items.
 set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+unset CDPATH
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 APP_NAME="AI Usage Bar"
 BUNDLE_ID="org.thenets.ai-usagebar-macos"
 EXEC="ai-usagebar-menubar"
 VERSION="1.0.0"
-APP="$DIR/$APP_NAME.app"
+DEST="$DIR/$APP_NAME.app"
+STAGE=$(mktemp -d "$DIR/.bundle.XXXXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+trap 'exit 1' HUP INT TERM
+APP="$STAGE/$APP_NAME.app"
 
 # 1. Build the executable.
 "$DIR/build.sh"
 
 # 2. Fresh bundle skeleton.
-rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$DIR/$EXEC" "$APP/Contents/MacOS/$EXEC"
 
 # Vendor marks are source-controlled SVGs, rasterized for reliable AppKit
 # template rendering in the menu bar.
-for mark in ClaudeCodeMark CodexMark OpenCodeMark; do
+for mark in ClaudeCodeMark CodexMark; do
     sips -s format png "$DIR/Resources/$mark.svg" --out "$APP/Contents/Resources/$mark.png" >/dev/null
 done
 cp "$DIR/Resources/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/"
 
 # 3. Render an app icon from an SF Symbol (rounded card + tinted gauge glyph),
 #    then pack it into AppIcon.icns via iconutil. Pure AppKit, no assets.
-ICONSET="$(mktemp -d)/AppIcon.iconset"
+ICONSET="$STAGE/AppIcon.iconset"
 mkdir -p "$ICONSET"
-GEN="$(mktemp -d)/mkicon.swift"
+GEN="$STAGE/mkicon.swift"
 cat > "$GEN" <<'SWIFT'
 import AppKit
 
@@ -89,7 +94,7 @@ for (name, px) in variants {
 }
 SWIFT
 
-if swiftc -O "$GEN" -o "$GEN.bin" 2>/dev/null && "$GEN.bin" "$ICONSET" \
+if /usr/bin/swiftc -O "$GEN" -o "$GEN.bin" 2>/dev/null && "$GEN.bin" "$ICONSET" \
    && iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns" 2>/dev/null; then
     ICON_KEY='<key>CFBundleIconFile</key><string>AppIcon</string>'
     echo "› Icon generated"
@@ -122,10 +127,14 @@ EOF
 
 # 5. PkgInfo + ad-hoc code signature (required for SMAppService login items).
 printf 'APPL????' > "$APP/Contents/PkgInfo"
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 \
-    && echo "› Ad-hoc signed" || echo "! codesign unavailable — Login Items may not persist"
+/usr/bin/plutil -lint "$APP/Contents/Info.plist" >/dev/null
+/usr/bin/codesign --force --sign - "$APP"
+/usr/bin/codesign --verify --strict "$APP"
+echo "› Ad-hoc signed"
 
-echo "✓ Built: $APP"
+rm -rf "$DEST"
+mv -fh "$APP" "$DEST"
+echo "✓ Built: $DEST"
 echo
-echo "Run now:            open \"$APP\""
-echo "Install:            cp -R \"$APP\" /Applications/   # then 'Open at Login' from the dropdown"
+echo "Run now:            open \"$DEST\""
+echo "Install:            cp -R \"$DEST\" /Applications/   # then 'Open at Login' from the dropdown"

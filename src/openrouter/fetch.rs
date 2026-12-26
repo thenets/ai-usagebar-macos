@@ -48,6 +48,10 @@ pub async fn fetch_snapshot(
     cache.ensure_dir()?;
     let _lock = acquire_lock(&cache.lock_path(), LOCK_TIMEOUT)?;
 
+    cache.begin_api_session(api_key)?;
+    if let Some(delay) = cache.rate_limit_remaining() {
+        return rate_limited(cache, delay);
+    }
     if let Some(bytes) = cache.fresh_payload(cache_ttl)? {
         return Ok(reuse_cache(bytes, cache, false));
     }
@@ -68,7 +72,19 @@ pub async fn fetch_snapshot(
                 cache_age: Some(Duration::ZERO),
             })
         }
+        Err(AppError::RateLimited { retry_after }) => {
+            let delay = cache.record_rate_limit(retry_after)?;
+            rate_limited(cache, delay)
+        }
         Err(e) if e.is_transient() => fallback_silent(cache),
+        Err(
+            error @ AppError::Http {
+                status: 401 | 403, ..
+            },
+        ) => {
+            cache.discard_snapshot()?;
+            Err(error)
+        }
         Err(AppError::Http { status, body }) => {
             cache.mark_stale();
             cache.write_last_error(status, &body);
@@ -80,6 +96,13 @@ pub async fn fetch_snapshot(
             fallback_with_error(cache, Some((0, e.to_string())))
         }
     }
+}
+
+fn rate_limited(cache: &Cache, delay: Duration) -> Result<FetchOutcome> {
+    let bytes = cache.maybe_payload()?.ok_or(AppError::RateLimited {
+        retry_after: Some(delay),
+    })?;
+    Ok(reuse_cache(bytes, cache, true))
 }
 
 fn fallback_silent(cache: &Cache) -> Result<FetchOutcome> {
@@ -161,6 +184,37 @@ async fn fetch_live(
     let credits_fut = fetch_one::<CreditsData>(client, &endpoints.credits, api_key);
     let key_fut = fetch_one::<KeyData>(client, &endpoints.key, api_key);
     let (credits, key) = tokio::join!(credits_fut, key_fut);
+    // A rejection from either endpoint invalidates both parts of the snapshot.
+    for result in [credits.as_ref().err(), key.as_ref().err()]
+        .into_iter()
+        .flatten()
+    {
+        if let AppError::Http {
+            status: status @ (401 | 403),
+            ..
+        } = result
+        {
+            return Err(AppError::Http {
+                status: *status,
+                body: crate::cache::status_message(*status).into(),
+            });
+        }
+    }
+    // Either endpoint can throttle the account, even if its peer failed first.
+    if let Some(delay) = [credits.as_ref().err(), key.as_ref().err()]
+        .into_iter()
+        .filter_map(|error| match error {
+            Some(AppError::RateLimited { retry_after }) => {
+                Some(retry_after.unwrap_or(crate::cache::DEFAULT_RETRY_AFTER))
+            }
+            _ => None,
+        })
+        .max()
+    {
+        return Err(AppError::RateLimited {
+            retry_after: Some(delay),
+        });
+    }
     Ok((credits?, key?))
 }
 
@@ -169,28 +223,13 @@ async fn fetch_one<T: for<'de> serde::Deserialize<'de>>(
     url: &str,
     api_key: &str,
 ) -> Result<T> {
-    let resp = tokio::time::timeout(
-        HTTP_TIMEOUT,
-        client
-            .get(url)
-            .header("Authorization", format!("Bearer {api_key}"))
-            .send(),
-    )
-    .await
-    .map_err(|_| AppError::Transport(format!("openrouter timeout: {url}")))??;
+    let resp = tokio::time::timeout(HTTP_TIMEOUT, client.get(url).bearer_auth(api_key).send())
+        .await
+        .map_err(|_| AppError::Transport(format!("openrouter timeout: {url}")))??;
 
-    let status = resp.status();
-    let bytes = resp.bytes().await?;
-
-    if !status.is_success() {
-        let body = String::from_utf8_lossy(&bytes).chars().take(200).collect();
-        return Err(AppError::Http {
-            status: status.as_u16(),
-            body,
-        });
-    }
+    let bytes = crate::http::usage_body(resp).await?;
     let env: OrEnvelope<T> = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::Schema(format!("openrouter {url}: {e}")))?;
+        .map_err(|_| AppError::Schema("Invalid openrouter usage response".into()))?;
     Ok(env.data)
 }
 
@@ -198,6 +237,41 @@ async fn fetch_one<T: for<'de> serde::Deserialize<'de>>(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn honors_longer_cooldown_across_both_endpoints() {
+        let mut server = mockito::Server::new_async().await;
+        let credits = server
+            .mock("GET", "/credits")
+            .with_status(429)
+            .with_header("Retry-After", "800")
+            .expect(1)
+            .create_async()
+            .await;
+        let key = server
+            .mock("GET", "/key")
+            .with_status(429)
+            .with_header("Retry-After", "90")
+            .expect(1)
+            .create_async()
+            .await;
+        let (_dir, cache) = cache_fixture();
+        let endpoints = Endpoints {
+            credits: format!("{}/credits", server.url()),
+            key: format!("{}/key", server.url()),
+        };
+        let client = reqwest::Client::new();
+        for _ in 0..2 {
+            let err = fetch_snapshot(&client, "fixture", &cache, &endpoints, Duration::ZERO)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AppError::RateLimited {retry_after: Some(delay)} if delay.as_secs() > 790)
+            );
+        }
+        credits.assert_async().await;
+        key.assert_async().await;
+    }
 
     fn cache_fixture() -> (TempDir, Cache) {
         let td = TempDir::new().unwrap();
@@ -249,11 +323,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_error_falls_back_to_cache_when_present() {
+    async fn http_401_discards_cached_usage() {
         let mut server = mockito::Server::new_async().await;
         server
             .mock("GET", "/api/v1/credits")
-            .with_status(401)
+            .with_status(429)
             .with_body(r#"{"error":"unauthorized"}"#)
             .create_async()
             .await;
@@ -265,6 +339,7 @@ mod tests {
             .await;
 
         let (_td, cache) = cache_fixture();
+        cache.begin_api_session("k").unwrap();
         // Seed cache with a "snapshot" repr.
         let seed = serde_json::json!({
             "snapshot": {
@@ -281,11 +356,8 @@ mod tests {
             credits: format!("{}/api/v1/credits", server.url()),
             key: format!("{}/api/v1/key", server.url()),
         };
-        let out = fetch_snapshot(&client, "k", &cache, &endpoints, Duration::from_secs(0))
-            .await
-            .unwrap();
-        assert!(out.stale);
-        assert_eq!(out.snapshot.label, "OpenRouter — seed");
-        assert_eq!(out.last_error.as_ref().map(|(c, _)| *c), Some(401));
+        let out = fetch_snapshot(&client, "k", &cache, &endpoints, Duration::from_secs(0)).await;
+        assert!(matches!(out, Err(AppError::Http { status: 401, .. })));
+        assert!(!cache.payload_path().exists());
     }
 }
