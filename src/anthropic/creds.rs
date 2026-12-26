@@ -183,10 +183,6 @@ fn parse(raw: &str) -> Result<CredentialsFile> {
     serde_json::from_str(raw).map_err(|_| invalid_credentials())
 }
 
-fn credentials_changed() -> AppError {
-    AppError::Credentials("Claude credentials changed during token refresh".into())
-}
-
 /// Merge only refreshed fields into the latest document for the original session.
 fn merge_oauth(
     existing: &str,
@@ -205,7 +201,7 @@ fn merge_oauth(
             .and_then(serde_json::Value::as_str)
             != Some(&original.refresh_token)
     {
-        return Err(credentials_changed());
+        return Err(AppError::SessionChanged);
     }
 
     oauth.insert("accessToken".into(), refreshed.access_token.clone().into());
@@ -233,7 +229,7 @@ impl CredentialStore<'_> {
                 default_file,
             } => keychain::update_raw(account, |raw| {
                 match std::fs::symlink_metadata(default_file) {
-                    Ok(_) => return Err(credentials_changed()),
+                    Ok(_) => return Err(AppError::SessionChanged),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(AppError::io_at(*default_file, e)),
                 }
@@ -429,7 +425,7 @@ mod tests {
         std::fs::write(&path, &latest).unwrap();
         assert!(matches!(
             store.write_back(&original, &refreshed),
-            Err(AppError::Credentials(_))
+            Err(AppError::SessionChanged)
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), latest);
 

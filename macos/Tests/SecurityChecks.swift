@@ -89,6 +89,7 @@ struct SecurityChecks {
         try testBundledEngine(in: temp)
         testKeychainRequests()
         try testEngineReadings()
+        try testCredentialGrace()
     }
 
     // The parent folder is group-writable here (0o770, set above), as
@@ -171,6 +172,7 @@ struct SecurityChecks {
         let rejected: [[String: Any]] = [
             marker,
             payload.merging(marker) { _, new in new },
+            payload.merging(["credentials_error": true]) { _, new in new },
             payload.merging(["vendor": "openai"]) { _, new in new },
             payload.merging(["session_verified": false]) { _, new in new },
             payload.merging(["last_error": ["status": 401]]) { _, new in new },
@@ -238,5 +240,72 @@ struct SecurityChecks {
         readings.expire(at: firstReceived + .seconds(60))
         assert(readings.snapshots.isEmpty)
         assert(readings.nextExpiry == nil)
+    }
+
+    static func testCredentialGrace() throws {
+        let start = ContinuousClock().now
+        let claude = "anthropic", codex = "openai"
+        func success(_ vendor: String, _ pct: Int) throws -> EngineReading {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "vendor": vendor, "stale": false, "session_verified": true,
+                "snapshot": ["weekly": ["utilization_pct": pct]],
+            ])
+            return EngineReading.decode(data, vendor: vendor)
+        }
+        let errorData = Data(#"{"clear_snapshot":true,"credentials_error":true}"#.utf8)
+        let rejected = EngineReading.decode(errorData, vendor: codex)
+        assert(rejected == .credentialsError)
+        for invalid in [
+            #"{"credentials_error":true}"#,
+            #"{"clear_snapshot":true,"credentials_error":"yes"}"#,
+            #"{"clear_snapshot":true,"credentials_error":true,"vendor":"anthropic"}"#,
+            #"{"clear_snapshot":true,"credentials_error":true,"session_verified":false}"#,
+        ] {
+            assert(EngineReading.decode(Data(invalid.utf8), vendor: codex) != .credentialsError)
+        }
+
+        var readings = UsageReadings()
+        func apply(_ reading: EngineReading, _ vendor: String, _ seconds: Int) {
+            readings.apply(reading, vendor: vendor, receivedAt: start + .seconds(seconds), interval: 3600)
+        }
+        // Neither a cold start nor a previously hidden value creates a label.
+        apply(rejected, codex, 0)
+        assert(readings.menuBarEntries.isEmpty && readings.nextExpiry == nil)
+        apply(try success(codex, 1), codex, 1)
+        apply(rejected, codex, 2)
+        assert(readings.menuBarEntries.isEmpty && readings.nextExpiry == nil)
+
+        apply(try success(claude, 58), claude, 3)
+        apply(try success(codex, 34), codex, 4)
+        apply(rejected, codex, 10)
+        let held = MenuBarEntry(vendor: codex, pct: 34, disconnected: true)
+        assert(readings.menuBarEntries == [
+            MenuBarEntry(vendor: claude, pct: 58, disconnected: false), held,
+        ])
+        assert(held.accessibilityLabel.contains("last known"))
+        assert(readings.snapshots[codex] == nil && readings.snapshots[claude] != nil)
+
+        // Both logos can be badged even when no detailed snapshots remain.
+        apply(.keychainRequired, claude, 20)
+        assert(readings.needsClaudeAccess && readings.snapshots.isEmpty)
+        assert(readings.menuBarEntries == [
+            MenuBarEntry(vendor: claude, pct: 58, disconnected: true), held,
+        ])
+        apply(rejected, codex, 1809)
+        assert(readings.nextExpiry == start + .seconds(1810))
+        assert(readings.menuBarEntries.last == held)
+        readings.expire(at: start + .seconds(1810))
+        apply(rejected, codex, 1811)
+        assert(readings.menuBarEntries.map(\.vendor) == [claude])
+        assert(readings.nextExpiry == start + .seconds(1820))
+
+        // Recovery replaces the old value, then a new outage gets its own deadline.
+        apply(try success(claude, 62), claude, 1812)
+        assert(!readings.needsClaudeAccess && readings.failures[claude] == nil)
+        assert(readings.menuBarEntries == [MenuBarEntry(vendor: claude, pct: 62, disconnected: false)])
+        apply(.credentialsError, claude, 1815)
+        assert(readings.nextExpiry == start + .seconds(3615))
+        apply(.unavailable("Session changed"), claude, 1816)
+        assert(readings.menuBarEntries.isEmpty && readings.nextExpiry == nil)
     }
 }

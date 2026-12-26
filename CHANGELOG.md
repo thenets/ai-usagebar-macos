@@ -7,6 +7,10 @@ Release pages: <https://github.com/thenets/ai-usagebar-macos/releases>.
 
 ## [Unreleased]
 
+### Added
+- When Claude or Codex credentials stop working, the menu bar keeps the last
+  weekly percentage for up to 30 minutes and badges the affected logo with **!**.
+
 ## [1.0.0] - 2026-12-26
 
 ### Added

@@ -132,8 +132,13 @@ async fn fetch_locked(
         .await
         {
             Ok(Ok(rr)) => {
-                let Ok(updated) = creds::write_back(creds_path, &auth, rr, Timestamp::now()) else {
-                    return auth_failure(cache);
+                let updated = match creds::write_back(creds_path, &auth, rr, Timestamp::now()) {
+                    Ok(updated) => updated,
+                    Err(AppError::SessionChanged) => {
+                        cache.discard_snapshot()?;
+                        return Err(AppError::SessionChanged);
+                    }
+                    Err(_) => return auth_failure(cache),
                 };
                 *revision = cache.begin_session()?;
                 let current = creds::read_from(creds_path)?.tokens;
@@ -142,7 +147,8 @@ async fn fetch_locked(
                     || current.account_id != updated.tokens.account_id
                     || current.id_token != updated.tokens.id_token
                 {
-                    return auth_failure(cache);
+                    cache.discard_snapshot()?;
+                    return Err(AppError::SessionChanged);
                 }
                 auth = updated;
                 plan_hint = auth.tokens.plan_type_from_id_token();
@@ -158,6 +164,10 @@ async fn fetch_locked(
             })) => return fallback_silent(cache, plan_hint.as_deref()),
             Ok(Err(e)) if e.is_transient() => {
                 return fallback_silent(cache, plan_hint.as_deref());
+            }
+            Ok(Err(error @ AppError::Schema(_))) => {
+                cache.discard_snapshot()?;
+                return Err(error);
             }
             Ok(Err(_)) => return auth_failure(cache),
             Err(_) => return fallback_silent(cache, plan_hint.as_deref()),
@@ -419,7 +429,7 @@ mod tests {
             Duration::ZERO,
         )
         .await;
-        assert!(matches!(out, Err(AppError::Credentials(_))));
+        assert!(matches!(out, Err(AppError::SessionChanged)));
         assert!(!cache.payload_path().exists());
         assert_eq!(cache.read_plan_hint(), None);
         usage.assert_async().await;

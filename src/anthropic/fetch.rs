@@ -172,18 +172,21 @@ async fn fetch_locked(
                     .saturating_mul(1000);
                 refreshed.expires_at_ms =
                     Timestamp::now().as_millisecond().saturating_add(expires_ms);
-                if store
-                    .write_back(&creds.claude_ai_oauth, &refreshed)
-                    .is_err()
-                {
-                    return auth_failure(cache);
+                match store.write_back(&creds.claude_ai_oauth, &refreshed) {
+                    Ok(()) => {}
+                    Err(AppError::SessionChanged) => {
+                        cache.discard_snapshot()?;
+                        return Err(AppError::SessionChanged);
+                    }
+                    Err(_) => return auth_failure(cache),
                 }
                 *revision = cache.begin_session()?;
                 let current = creds::read_from(creds_path)?.claude_ai_oauth;
                 if current.access_token != refreshed.access_token
                     || current.refresh_token != refreshed.refresh_token
                 {
-                    return auth_failure(cache);
+                    cache.discard_snapshot()?;
+                    return Err(AppError::SessionChanged);
                 }
                 cache.write_plan_hint(&plan_label);
                 creds.claude_ai_oauth = refreshed;
@@ -198,6 +201,10 @@ async fn fetch_locked(
             })) => return fallback_to_cache_silent(cache, plan_label),
             Ok(Err(e)) if e.is_transient() => {
                 return fallback_to_cache_silent(cache, plan_label);
+            }
+            Ok(Err(error @ AppError::Schema(_))) => {
+                cache.discard_snapshot()?;
+                return Err(error);
             }
             Ok(Err(_)) => return auth_failure(cache),
             Err(_) => return fallback_to_cache_silent(cache, plan_label),

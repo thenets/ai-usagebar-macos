@@ -315,9 +315,7 @@ fn revision_before(
         .map_err(|_| invalid_revision())?
         .timestamp();
     if latest.as_second() >= started {
-        return Err(AppError::Credentials(
-            "Keychain login changed recently. Retry on the next poll.".into(),
-        ));
+        return Err(AppError::SessionChanged);
     }
     let mut hash = DefaultHasher::new();
     (SERVICE, account, creation, modification).hash(&mut hash);
@@ -393,7 +391,10 @@ mod tests {
             .unwrap()
             .as_second();
         assert!(revision_before("test", timestamp, timestamp, start - 1).is_err());
-        assert!(revision_before("test", timestamp, timestamp, start).is_err());
+        assert!(matches!(
+            revision_before("test", timestamp, timestamp, start),
+            Err(AppError::SessionChanged)
+        ));
         assert!(revision_before("test", timestamp, timestamp, start + 1).is_ok());
     }
 

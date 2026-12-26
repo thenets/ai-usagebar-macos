@@ -98,6 +98,8 @@ defaults write org.thenets.ai-usagebar-macos vendor -string anthropic
 The engine reads Claude Code and Codex credentials **without modifying them by
 default**. If a login expires, open the corresponding CLI and sign in again,
 then select **Refresh now**. Usage polling continues even with token refresh off.
+An **!** on a provider's logo means its credential check failed. The menu bar
+keeps its last visible percentage for up to 30 minutes while it retries.
 
 To let the engine rotate tokens for a provider, set `allow_token_refresh = true`
 in that provider’s `[anthropic]` or `[openai]` section of

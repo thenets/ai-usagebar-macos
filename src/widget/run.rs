@@ -3,6 +3,7 @@
 //! into a fallback `⚠` JSON / pretty line so Waybar never hides the module.
 
 use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -163,10 +164,12 @@ async fn anthropic_json(cli: &Cli, config: &Config) -> Result<Value> {
             None => anthropic::creds::default_path()?,
         },
     };
-    let cache = cache.for_credentials(
-        &creds_path,
-        cfg!(target_os = "macos") && creds_path == anthropic::creds::default_path()?,
-    )?;
+    let cache = cache
+        .for_credentials(
+            &creds_path,
+            cfg!(target_os = "macos") && creds_path == anthropic::creds::default_path()?,
+        )
+        .map_err(|error| credential_file_error(error, &creds_path))?;
     let endpoints = anthropic::fetch::Endpoints::default();
     let outcome = anthropic::fetch::fetch_snapshot_with_policy(
         &client,
@@ -179,7 +182,8 @@ async fn anthropic_json(cli: &Cli, config: &Config) -> Result<Value> {
             keychain: cli.keychain,
         },
     )
-    .await?;
+    .await
+    .map_err(|error| credential_file_error(error, &creds_path))?;
 
     Ok(json_output(
         Vendor::Anthropic,
@@ -197,7 +201,9 @@ async fn openai_json(cli: &Cli, config: &Config) -> Result<Value> {
         Some(p) => p.to_path_buf(),
         None => openai::creds::default_path()?,
     };
-    let cache = cache.for_credentials(&creds_path, false)?;
+    let cache = cache
+        .for_credentials(&creds_path, false)
+        .map_err(|error| credential_file_error(error, &creds_path))?;
     let endpoints = openai::fetch::Endpoints::default();
     let outcome = openai::fetch::fetch_snapshot_with_policy(
         &client,
@@ -207,7 +213,8 @@ async fn openai_json(cli: &Cli, config: &Config) -> Result<Value> {
         DEFAULT_TTL,
         config.openai.allow_token_refresh,
     )
-    .await?;
+    .await
+    .map_err(|error| credential_file_error(error, &creds_path))?;
 
     Ok(json_output(
         Vendor::Openai,
@@ -553,10 +560,30 @@ fn theme_from_cli(cli: &Cli) -> Theme {
 fn json_failure(error: &AppError, cli: &Cli) -> Value {
     let mut output = json!(fallback(error, cli));
     output["clear_snapshot"] = json!(true);
+    if matches!(
+        error,
+        AppError::Credentials(_)
+            | AppError::Http {
+                status: 401 | 403,
+                ..
+            }
+            | AppError::KeychainRequired
+    ) {
+        output["credentials_error"] = json!(true);
+    }
     if matches!(error, AppError::KeychainRequired) {
         output["keychain_required"] = json!(true);
     }
     output
+}
+
+fn credential_file_error(error: AppError, creds_path: &Path) -> AppError {
+    match error {
+        AppError::Io { path, .. } if path == creds_path => {
+            AppError::Credentials("Could not read the credentials file. Check your sign-in.".into())
+        }
+        other => other,
+    }
 }
 
 fn json_output(
@@ -693,6 +720,7 @@ fn deepseek_snapshot_json(snapshot: &DeepseekSnapshot) -> Value {
 fn fallback(err: &AppError, _cli: &Cli) -> WaybarOutput {
     let tooltip = match err {
         AppError::Credentials(m) => format!("Credentials error.\n{m}"),
+        AppError::SessionChanged => format!("Credentials error.\n{err}"),
         AppError::Http { status, body } => format!("HTTP {status}\n{body}"),
         AppError::Schema(m) => format!("API schema drift.\n{m}"),
         AppError::Io { path, source } => format!("I/O error at {}.\n{source}", path.display()),
@@ -728,16 +756,139 @@ mod tests {
             json!({}),
         );
         assert_eq!(ok["session_verified"], true);
+        assert!(ok.get("credentials_error").is_none());
         let error = json_failure(&AppError::Toml, &cli_default());
         assert_eq!(error["clear_snapshot"], true);
         assert!(error["text"].is_string());
         assert!(error.get("snapshot").is_none());
         assert!(error.get("keychain_required").is_none());
+        assert!(error.get("credentials_error").is_none());
         let blocked = json_failure(&AppError::KeychainRequired, &cli_default());
         assert_eq!(blocked["keychain_required"], true);
         assert_eq!(blocked["clear_snapshot"], true);
+        assert_eq!(blocked["credentials_error"], true);
         assert_eq!(blocked["text"], "⚠");
         assert!(blocked.get("snapshot").is_none());
+    }
+
+    #[test]
+    fn json_distinguishes_credential_failures_from_other_errors() {
+        let cli = cli_default();
+        for error in [
+            AppError::Credentials("missing token".into()),
+            AppError::Http {
+                status: 401,
+                body: "Unauthorized".into(),
+            },
+            AppError::Http {
+                status: 403,
+                body: "Forbidden".into(),
+            },
+        ] {
+            let output = json_failure(&error, &cli);
+            assert_eq!(output["credentials_error"], true);
+            assert_eq!(output["clear_snapshot"], true);
+            assert!(output.get("snapshot").is_none());
+        }
+        for error in [
+            AppError::SessionChanged,
+            AppError::Schema("invalid usage response".into()),
+            AppError::Http {
+                status: 500,
+                body: "Server error".into(),
+            },
+        ] {
+            let output = json_failure(&error, &cli);
+            assert!(output.get("credentials_error").is_none());
+            assert_eq!(output["clear_snapshot"], true);
+        }
+    }
+
+    #[test]
+    fn only_io_at_the_credential_path_is_a_credential_failure() {
+        let creds_path = Path::new("sample-credentials.json");
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let credentials = credential_file_error(AppError::io_at(creds_path, missing), creds_path);
+        assert!(matches!(credentials, AppError::Credentials(_)));
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let cache = credential_file_error(
+            AppError::io_at("sample-cache/usage.json", denied),
+            creds_path,
+        );
+        assert!(matches!(cache, AppError::Io { .. }));
+    }
+
+    #[tokio::test]
+    async fn malformed_oauth_refresh_replies_do_not_signal_credential_failure() {
+        let mut server = mockito::Server::new_async().await;
+        let refresh = server
+            .mock("POST", "/token")
+            .with_body("{}")
+            .expect(2)
+            .create_async()
+            .await;
+        let usage = server.mock("GET", "/usage").expect(0).create_async().await;
+        let client = Client::new();
+        let dir = tempfile::TempDir::new().unwrap();
+        let creds_path = dir.path().join("credentials.json");
+        let cache = Cache::at(dir.path().join("cache"));
+        cache.ensure_dir().unwrap();
+        let token_url = format!("{}/token", server.url());
+        let usage_url = format!("{}/usage", server.url());
+
+        std::fs::write(
+            &creds_path,
+            r#"{"claudeAiOauth":{"accessToken":"AT","refreshToken":"RT","expiresAt":0}}"#,
+        )
+        .unwrap();
+        let anthropic_error = anthropic::fetch::fetch_snapshot_with_policy(
+            &client,
+            &creds_path,
+            &cache,
+            &anthropic::fetch::Endpoints {
+                token: token_url.clone(),
+                usage: usage_url.clone(),
+            },
+            Duration::ZERO,
+            anthropic::fetch::FetchPolicy {
+                allow_token_refresh: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+        std::fs::write(
+            &creds_path,
+            r#"{"tokens":{"access_token":"AT","refresh_token":"RT","id_token":""}}"#,
+        )
+        .unwrap();
+        let openai_error = openai::fetch::fetch_snapshot_with_policy(
+            &client,
+            &creds_path,
+            &cache,
+            &openai::fetch::Endpoints {
+                token: token_url,
+                usage: usage_url,
+            },
+            Duration::ZERO,
+            true,
+        )
+        .await
+        .unwrap_err();
+
+        let cli = cli_default();
+        for error in [anthropic_error, openai_error] {
+            assert!(matches!(error, AppError::Schema(_)));
+            assert!(
+                json_failure(&error, &cli)
+                    .get("credentials_error")
+                    .is_none()
+            );
+        }
+        refresh.assert_async().await;
+        usage.assert_async().await;
     }
 
     fn dummy_outcome() -> FetchOutcome {

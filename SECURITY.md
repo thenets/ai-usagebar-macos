@@ -20,7 +20,9 @@ Each provider has a separate `allow_token_refresh` setting. Enabling it permits 
 - [x] Allow one request per provider at a time. Limit background processes to 30 seconds and all output to 1 MiB per request.
 - [x] Disable Keychain dialogs during background work. Only explicit authorization may wait beyond 30 seconds. Keep the fetch lock while waiting and reject concurrent authorization attempts.
 - [x] Check the credential source before cache reuse and after OAuth requests. Invalidate snapshots, plan labels and cooldowns when the session changes. Discard cached usage after HTTP 401 or 403.
-- [x] Hide a vendor’s readings on a failed poll or engine change. Limit menu-bar fallback to verified snapshots under two minutes old. Ignore terminal results from superseded configurations.
+- [x] Clear detailed readings on a failed poll. Limit cached fallback snapshots to verified sessions and data under two minutes old. Clear all readings on engine replacement and ignore terminal results from superseded configurations.
+
+After a credential failure, including a missing login after sign-out, the menu bar can retain the last visible weekly percentage for up to 30 minutes. A badge marks it as disconnected. This value lives only in memory and may belong to the previous login if credentials were replaced between polls. An explicit session change reported during a request clears it immediately. Quitting the app also clears it.
 
 Sign-out takes effect on the next poll. OAuth checks compare file identity and timestamps or the Keychain entry’s account and date metadata. The engine defers Keychain results from the current second because the dates have one-second precision. These checks detect local changes but cannot detect remote revocation until a live request fails. API-key caches use a SHA-256 digest of the resolved key as a local marker. Treat the marker and cached usage as private.
 

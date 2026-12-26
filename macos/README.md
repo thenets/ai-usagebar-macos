@@ -75,9 +75,8 @@ grant permission to modify the executable or route to it. An invalid configured
 path produces an error in the menu bar. **Open TUI** uses the same search directories for
 `ai-usagebar-tui`.
 
-The menu-bar label is a system SF Symbol + text, so it adapts to a light or dark
-menu bar automatically; the configurable colors tint the gauge fills in the
-dropdown.
+The menu-bar logos and percentages adapt to a light or dark menu bar
+automatically. The configurable colors tint the gauge fills in the dropdown.
 
 ## How it works
 
@@ -88,12 +87,17 @@ main thread** (`DispatchQueue.global` → back to `@MainActor` for UI), so the U
 never blocks. The app is a `MenuBarExtra` scene with
 `.setActivationPolicy(.accessory)` — a menu-bar agent with no Dock icon.
 
-The two providers poll concurrently. A failed poll clears the affected
-provider. After sign-out or an account change, the next poll checks the
-credential source. The app only shows stale data if the engine confirms the
-session and the cached usage is less than two minutes old. Replacing the
-engine clears both readings. Update the engine and the menu bar together
-for the full set of checks.
+The two providers poll independently. If a login expires, credentials go
+missing or Claude needs Keychain access, a small **!** appears on the affected
+logo. The menu bar keeps the last visible weekly percentage in memory for
+30 minutes from the first failed credential check. Retries do not restart the
+timer. A successful reading removes the badge and updates the percentage.
+
+The dropdown clears that provider's details immediately. Other failures and
+detected session changes clear the percentage too. The app accepts cached
+fallback snapshots only when the engine verifies the session and the data is
+less than two minutes old. Replacing the engine clears both readings. Update
+the engine and the menu bar together for the full set of checks.
 
 ## Claude Keychain access
 

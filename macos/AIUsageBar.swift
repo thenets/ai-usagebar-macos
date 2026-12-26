@@ -188,6 +188,7 @@ private func parseSnapshot(_ snap: [String: Any], vendor: String) -> Snapshot? {
 enum EngineReading: Equatable {
     case snapshot(Snapshot, staleAge: Int?)
     case unavailable(String)
+    case credentialsError
     case keychainRequired
 
     private static let staleLifetime = 120
@@ -200,6 +201,7 @@ enum EngineReading: Equatable {
         let cacheAgeSeconds: Int?
         let sessionVerified: Bool?
         let clearSnapshot: Bool?
+        let credentialsError: Bool?
         let keychainRequired: Bool?
         let lastError: Failure?
         let text: String?
@@ -212,10 +214,16 @@ enum EngineReading: Equatable {
         guard let metadata = try? decoder.decode(Metadata.self, from: data) else {
             return unavailable
         }
+        guard metadata.vendor == nil || metadata.vendor == vendor,
+              metadata.sessionVerified != false else { return unavailable }
         if metadata.clearSnapshot == true {
-            return vendor == "anthropic" && metadata.keychainRequired == true ? .keychainRequired : unavailable
+            if metadata.keychainRequired == true {
+                return vendor == "anthropic" ? .keychainRequired : unavailable
+            }
+            return metadata.credentialsError == true ? .credentialsError : unavailable
         }
-        guard let document = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard metadata.credentialsError != true, metadata.keychainRequired != true,
+              let document = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return unavailable
         }
         guard let payload = document["snapshot"] as? [String: Any] else {
@@ -225,7 +233,6 @@ enum EngineReading: Equatable {
             return unavailable
         }
         guard metadata.vendor == vendor,
-              metadata.sessionVerified != false,
               let stale = metadata.stale,
               let snapshot = parseSnapshot(payload, vendor: vendor) else { return unavailable }
         if let status = metadata.lastError?.status,
@@ -248,7 +255,7 @@ enum EngineReading: Equatable {
             return .seconds(Self.staleLifetime - staleAge)
         case .snapshot:
             return .seconds(refreshInterval + Double(engineTimeout))
-        case .unavailable, .keychainRequired:
+        case .unavailable, .credentialsError, .keychainRequired:
             return .zero
         }
     }
@@ -535,39 +542,72 @@ func openSettingsWindow() {
     }
 }
 
-// Keep each vendor independent. An unsuccessful poll must never implicitly
-// carry forward a previous snapshot, even if another vendor succeeds.
+struct MenuBarEntry: Equatable {
+    static let minimumPercent = 2
+    let vendor: String
+    let pct: Int
+    let disconnected: Bool
+
+    var accessibilityLabel: String {
+        let name = vendorDisplayName(vendor)
+        return disconnected ? "\(name) disconnected, last known \(pct) percent" : "\(name) \(pct) percent"
+    }
+}
+
+// A vendor has at most one deadline, for either a snapshot or a menu-bar
+// percentage. Never retain the full snapshot across a credential failure.
 struct UsageReadings {
     private(set) var snapshots: [String: Snapshot] = [:]
     private(set) var failures: [String: String] = [:]
     private(set) var needsClaudeAccess = false
+    private var heldPercentages: [String: Int] = [:]
     private var expirations: [String: ContinuousClock.Instant] = [:]
 
     var nextExpiry: ContinuousClock.Instant? { expirations.values.min() }
+    var menuBarEntries: [MenuBarEntry] {
+        let live = snapshots.compactMap { vendor, snapshot -> MenuBarEntry? in
+            guard snapshot.weekly.pct >= MenuBarEntry.minimumPercent else { return nil }
+            return MenuBarEntry(vendor: vendor, pct: snapshot.weekly.pct, disconnected: false)
+        }
+        let held = heldPercentages.map { MenuBarEntry(vendor: $0.key, pct: $0.value, disconnected: true) }
+        return (live + held).sorted { $0.vendor < $1.vendor }
+    }
 
     mutating func apply(_ reading: EngineReading, vendor: String,
                         receivedAt: ContinuousClock.Instant, interval: Double) {
+        expire(at: receivedAt)
         if vendor == "anthropic" { needsClaudeAccess = reading == .keychainRequired }
         switch reading {
         case .snapshot(let snapshot, _):
+            heldPercentages.removeValue(forKey: vendor)
             snapshots[vendor] = snapshot
             failures.removeValue(forKey: vendor)
             expirations[vendor] = receivedAt + reading.validFor(refreshInterval: interval)
-        case .unavailable, .keychainRequired:
+        case .credentialsError, .keychainRequired:
+            failures[vendor] = reading == .keychainRequired
+                ? "Claude needs Keychain access." : "Check your \(vendorDisplayName(vendor)) sign-in."
+            // Only the first failure has a snapshot to consume. Retries cannot extend grace.
+            if let snapshot = snapshots.removeValue(forKey: vendor) {
+                expirations.removeValue(forKey: vendor)
+                if snapshot.weekly.pct >= MenuBarEntry.minimumPercent {
+                    heldPercentages[vendor] = snapshot.weekly.pct
+                    expirations[vendor] = receivedAt + .seconds(30 * 60)
+                }
+            }
+        case .unavailable(let message):
+            heldPercentages.removeValue(forKey: vendor)
             snapshots.removeValue(forKey: vendor)
             expirations.removeValue(forKey: vendor)
-            if case .unavailable(let message) = reading {
-                failures[vendor] = message
-            } else {
-                failures[vendor] = "Claude needs Keychain access."
-            }
+            failures[vendor] = message
         }
     }
 
     mutating func expire(at now: ContinuousClock.Instant) {
         for (vendor, expiry) in expirations where expiry <= now {
-            snapshots.removeValue(forKey: vendor)
-            failures[vendor] = "\(vendorDisplayName(vendor)) usage has expired."
+            heldPercentages.removeValue(forKey: vendor)
+            if snapshots.removeValue(forKey: vendor) != nil {
+                failures[vendor] = "\(vendorDisplayName(vendor)) usage has expired."
+            }
             expirations.removeValue(forKey: vendor)
         }
     }
@@ -580,6 +620,7 @@ final class UsageModel: ObservableObject {
 
     @Published private var readings = UsageReadings()
     var snapshots: [String: Snapshot] { readings.snapshots }
+    var menuBarEntries: [MenuBarEntry] { readings.menuBarEntries }
     @Published private(set) var errorText: String?
 
     private var timer: Timer?
@@ -701,40 +742,28 @@ struct MenuBarLabel: View {
     @ObservedObject var model: UsageModel
 
     var body: some View {
+        let entries = model.menuBarEntries
         Group {
-            if model.snapshots.isEmpty {
+            if !entries.isEmpty {
+                Image(nsImage: Self.compactStatusImage(entries))
+                    .renderingMode(.template)
+                    .accessibilityLabel(entries.map(\.accessibilityLabel).joined(separator: ", "))
+            } else if model.snapshots.isEmpty {
                 HStack(spacing: 4) {
                     Image(systemName: "gauge.with.dots.needle.50percent")
                     Text(model.errorText != nil ? "⚠" : "…")
                 }
-            } else if entries.isEmpty {
+            } else {
                 HStack(spacing: 4) {
                     Image(systemName: "gauge.with.dots.needle.50percent")
                     Text("idle")
                 }
-            } else {
-                Image(nsImage: compactStatusImage)
-                    .renderingMode(.template)
-                    .accessibilityLabel(accessibilitySummary)
             }
         }
         .fixedSize()
     }
 
-    private var entries: [(vendor: String, pct: Int)] {
-        model.snapshots.keys.sorted().compactMap { vendor -> (vendor: String, pct: Int)? in
-            entry(for: vendor)
-        }
-    }
-
-    private func entry(for vendor: String) -> (vendor: String, pct: Int)? {
-        guard let snapshot = model.snapshots[vendor] else { return nil }
-        let pct = snapshot.weekly.pct
-        guard pct >= 2 else { return nil }
-        return (vendor, pct)
-    }
-
-    private var compactStatusImage: NSImage {
+    static func compactStatusImage(_ entries: [MenuBarEntry]) -> NSImage {
         // MenuBarExtra drops later sibling views. Compose both marks and their
         // live values into one template image so AppKit sees one label while
         // still applying the native menu-bar tint in every state.
@@ -753,7 +782,8 @@ struct MenuBarLabel: View {
             let image = resources[entry.vendor].flatMap {
                 Bundle.main.url(forResource: $0, withExtension: "png")
             }.flatMap(NSImage.init(contentsOf:))
-            return (image: image, text: text, textSize: text.size(withAttributes: attributes))
+            return (image: image, text: text, textSize: text.size(withAttributes: attributes),
+                    disconnected: entry.disconnected)
         }
         let width = segments.enumerated().reduce(CGFloat.zero) { total, item in
             let separatorWidth = item.offset == 0 ? 0 : separatorSize.width
@@ -768,8 +798,9 @@ struct MenuBarLabel: View {
                                    withAttributes: attributes)
                     x += separatorSize.width
                 }
-                segment.image?.draw(in: NSRect(x: x, y: (height - markSize) / 2,
-                                               width: markSize, height: markSize))
+                let mark = NSRect(x: x, y: (height - markSize) / 2, width: markSize, height: markSize)
+                segment.image?.draw(in: mark)
+                if segment.disconnected { drawWarning(on: mark) }
                 x += markSize + markGap
                 segment.text.draw(at: NSPoint(x: x, y: (height - segment.textSize.height) / 2),
                                   withAttributes: attributes)
@@ -781,9 +812,24 @@ struct MenuBarLabel: View {
         return image
     }
 
-    private var accessibilitySummary: String {
-        entries.map { "\(vendorDisplayName($0.vendor)) \($0.pct) percent" }
-            .joined(separator: ", ")
+    // Cut the halo and exclamation out of the template so both follow the
+    // menu bar's light, dark and selected appearances without moving the text.
+    nonisolated private static func drawWarning(on mark: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let badge = CGRect(x: mark.maxX - 8, y: mark.minY, width: 9, height: 9)
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setBlendMode(.clear)
+        context.fillEllipse(in: badge.insetBy(dx: -1, dy: -1))
+        context.setBlendMode(.normal)
+        context.setFillColor(NSColor.black.cgColor)
+        context.fillEllipse(in: badge)
+        context.setBlendMode(.clear)
+        context.translateBy(x: badge.minX, y: badge.minY)
+        context.fillEllipse(in: CGRect(x: 3.65, y: 1.3, width: 1.7, height: 1.7))
+        context.addPath(CGPath(roundedRect: CGRect(x: 3.75, y: 3.8, width: 1.5, height: 3.9),
+                               cornerWidth: 0.75, cornerHeight: 0.75, transform: nil))
+        context.fillPath()
     }
 }
 
@@ -887,12 +933,19 @@ struct UsagePopover: View {
 
     @ViewBuilder private var content: some View {
         let vendors = model.snapshots.keys.sorted()
+        let disconnected = model.menuBarEntries.filter(\.disconnected)
         if model.needsClaudeAccess {
             MenuButton(title: model.authorizingClaude ? "Waiting for Keychain…" : "Authorize Claude…",
                        systemImage: "key") { model.authorizeClaude() }
                 .disabled(model.claudeBusy)
         }
-        if !vendors.isEmpty {
+        if !vendors.isEmpty || !disconnected.isEmpty {
+            ForEach(disconnected, id: \.vendor) { entry in
+                Label("\(vendorDisplayName(entry.vendor)) disconnected. Showing last known usage for up to 30 minutes.",
+                      systemImage: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             ForEach(vendors, id: \.self) { key in
                 if let s = model.snapshots[key] {
                     vendorSection(s)

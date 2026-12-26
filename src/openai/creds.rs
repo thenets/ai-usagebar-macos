@@ -83,9 +83,7 @@ pub(super) fn write_back(
         || latest.extra.get("auth_mode") != original.extra.get("auth_mode")
         || latest.extra.get("OPENAI_API_KEY") != original.extra.get("OPENAI_API_KEY")
     {
-        return Err(AppError::Credentials(
-            "Codex credentials changed during token refresh".into(),
-        ));
+        return Err(AppError::SessionChanged);
     }
 
     tokens.access_token = refreshed.access_token;
@@ -278,7 +276,7 @@ mod tests {
 
         assert!(matches!(
             write_back(&path, &original, refresh_response(), now),
-            Err(AppError::Credentials(_))
+            Err(AppError::SessionChanged)
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
 

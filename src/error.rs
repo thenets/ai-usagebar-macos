@@ -28,6 +28,10 @@ pub enum AppError {
     #[error("credentials error: {0}")]
     Credentials(String),
 
+    /// A credential source changed during a read. Drop even the menu-bar percentage.
+    #[error("Credential source changed or is unavailable")]
+    SessionChanged,
+
     /// macOS requires an explicit user decision before reading Claude's login.
     #[error(
         "Claude needs Keychain access. Choose Authorize Claude, press r in the Claude tab, or use --keychain authorize."

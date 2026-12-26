@@ -112,7 +112,7 @@ impl CredentialSource {
 }
 
 fn session_changed() -> AppError {
-    AppError::Credentials("Credential source changed or is unavailable".into())
+    AppError::SessionChanged
 }
 
 fn remove_if_present(path: PathBuf) -> Result<()> {
