@@ -18,4 +18,6 @@
 # macOS build artifacts (regenerate with macos/build.sh or macos/bundle.sh)
 macos/ai-usagebar-menubar
 macos/*.app/
+# Release packages (make release-build)
+macos/dist/
 .DS_Store

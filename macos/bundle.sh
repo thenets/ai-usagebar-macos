@@ -2,6 +2,15 @@
 # Package the menu bar app into a proper "AI Usage Bar.app" bundle — no Xcode.
 # The bundle can be dragged to /Applications and toggled from the app's own
 # "Open at Login" item (SMAppService) or System Settings › Login Items.
+#
+# macos/release.sh sets these; a local build needs none of them:
+#   APP_VERSION, APP_BUILD   CFBundleShortVersionString and CFBundleVersion
+#   APP_COMMIT               the commit it is built from (Info.plist GitCommit)
+#   APP_DEST                 where the bundle goes
+#   ENGINE_DIR               a folder whose ai-usagebar and ai-usagebar-tui are
+#                            embedded beside the app's executable
+#   NOTICES_FILE             the licenses of the embedded engine's crates
+#   MACOS_SIGN_IDENTITY      a certificate; also turns the hardened runtime on
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 unset CDPATH
@@ -10,8 +19,11 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="AI Usage Bar"
 BUNDLE_ID="org.thenets.ai-usagebar-macos"
 EXEC="ai-usagebar-menubar"
-VERSION="1.0.0"
-DEST="$DIR/$APP_NAME.app"
+VERSION="1.0.0"   # the app's version; the engine has its own, in Cargo.toml
+VERSION="${APP_VERSION:-$VERSION}"
+BUILD="${APP_BUILD:-$VERSION}"
+IDENTITY="${MACOS_SIGN_IDENTITY:--}"
+DEST="${APP_DEST:-$DIR/$APP_NAME.app}"
 STAGE=$(mktemp -d "$DIR/.bundle.XXXXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -24,12 +36,27 @@ APP="$STAGE/$APP_NAME.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$DIR/$EXEC" "$APP/Contents/MacOS/$EXEC"
 
-# Vendor marks are source-controlled SVGs, rasterized for reliable AppKit
-# template rendering in the menu bar.
-for mark in ClaudeCodeMark CodexMark; do
-    sips -s format png "$DIR/Resources/$mark.svg" --out "$APP/Contents/Resources/$mark.png" >/dev/null
-done
+# Vendor marks: 96 px renderings of the SVGs beside them, for reliable AppKit
+# template rendering in the menu bar. They are committed because macOS's own
+# SVG reader (sips) distorts CodexMark. After changing one:
+#   rsvg-convert -w 96 -h 96 CodexMark.svg -o CodexMark.png
+cp "$DIR/Resources/ClaudeCodeMark.png" "$DIR/Resources/CodexMark.png" "$APP/Contents/Resources/"
 cp "$DIR/Resources/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/"
+cp "$DIR/../LICENSE" "$APP/Contents/Resources/LICENSE.txt"
+
+# A release carries the engine, so nothing else has to be installed.
+ENGINE=()
+if [[ -n "${ENGINE_DIR:-}" ]]; then
+    ENGINE=(ai-usagebar ai-usagebar-tui)
+    for tool in "${ENGINE[@]}"; do
+        /usr/bin/install -m 755 "$ENGINE_DIR/$tool" "$APP/Contents/MacOS/$tool"
+    done
+    cp "$NOTICES_FILE" "$APP/Contents/Resources/RUST_NOTICES.txt"
+fi
+COMMIT_KEY=''
+if [[ -n "${APP_COMMIT:-}" ]]; then
+    COMMIT_KEY="<key>GitCommit</key><string>$APP_COMMIT</string>"
+fi
 
 # 3. Render an app icon from an SF Symbol (rounded card + tinted gauge glyph),
 #    then pack it into AppIcon.icns via iconutil. Pure AppKit, no assets.
@@ -116,21 +143,37 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleExecutable</key><string>$EXEC</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
-    <key>CFBundleVersion</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>$BUILD</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>Open TUI opens the terminal view of your usage in Terminal.</string>
+    $COMMIT_KEY
     $ICON_KEY
 </dict>
 </plist>
 EOF
 
-# 5. PkgInfo + ad-hoc code signature (required for SMAppService login items).
+# 5. PkgInfo + code signature (required for SMAppService login items): ad hoc,
+#    or MACOS_SIGN_IDENTITY with the hardened runtime and a secure timestamp,
+#    which notarization needs. The embedded engine is signed before the app.
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 /usr/bin/plutil -lint "$APP/Contents/Info.plist" >/dev/null
-/usr/bin/codesign --force --sign - "$APP"
-/usr/bin/codesign --verify --strict "$APP"
-echo "› Ad-hoc signed"
+if [[ "$IDENTITY" == - ]]; then
+    for tool in ${ENGINE[@]+"${ENGINE[@]}"}; do
+        /usr/bin/codesign --force --sign - "$APP/Contents/MacOS/$tool"
+    done
+    /usr/bin/codesign --force --sign - "$APP"
+else
+    for tool in ${ENGINE[@]+"${ENGINE[@]}"}; do
+        /usr/bin/codesign --force --options runtime --timestamp --sign "$IDENTITY" \
+            --identifier "$BUNDLE_ID.$tool" "$APP/Contents/MacOS/$tool"
+    done
+    /usr/bin/codesign --force --options runtime --timestamp --sign "$IDENTITY" \
+        --entitlements "$DIR/Resources/AIUsageBar.entitlements" "$APP"
+fi
+/usr/bin/codesign --verify --deep --strict "$APP"
+echo "› Signed: ${IDENTITY/#-/ad hoc}"
 
 rm -rf "$DEST"
 mv -fh "$APP" "$DEST"
