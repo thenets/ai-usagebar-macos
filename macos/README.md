@@ -20,8 +20,8 @@ Swift file (`AIUsageBar.swift`); no Xcode project.
 - The `ai-usagebar` engine binary on the Mac. Build it from this repo:
   `cargo install --locked --path ..` (lands in `~/.cargo/bin`) — see the
   [main README](../README.md).
-- Run `claude` once so its OAuth creds are in the login **Keychain**; the engine
-  reads them there after you grant access.
+- Sign in with `claude`. Choose the [status line](#claude-code-status-line)
+  for credential-free usage or grant Keychain access for detailed usage.
 
 ## Build & run
 
@@ -98,6 +98,52 @@ detected session changes clear the percentage too. The app accepts cached
 fallback snapshots only when the engine verifies the session and the data is
 less than two minutes old. Replacing the engine clears both readings. Update
 the engine and the menu bar together for the full set of checks.
+
+## Claude Code status line
+
+1. Install the app and engine together. Open the menu bar and select
+   **Use Claude Code status line…**. Confirm **Use Status Line**.
+2. Send a message in a trusted Claude Code terminal session. Claude supplies
+   [rate limits](https://code.claude.com/docs/en/statusline#rate-limit-usage)
+   after the first response on supported plans. A project or managed setting
+   can override your user status line.
+3. Open the menu to see the last observation time and available weekly and
+   five-hour gauges. Only the weekly value appears next to the clock.
+
+The app updates the `statusLine` command in `~/.claude/settings.json`. If
+you already have a command, the helper passes its input through unchanged.
+Otherwise you get a simple terminal line with both available percentages.
+Choose **Use Keychain for all Claude usage…** to undo the integration before moving or
+uninstalling the app. Setup expects the default user settings path and a
+regular JSON file owned by you.
+
+By default, status line mode skips Claude login access. **Refresh now** rereads
+the local observation. Codex continues to poll normally. The standalone CLI
+and TUI keep their own login behavior.
+
+Each window disappears at its reset or 30 minutes after the last valid
+observation, whichever comes first. Claude may report either window alone.
+The latest reporting session wins across terminals. The status line cannot
+verify account changes or track usage from other clients while the terminal
+is idle.
+
+### Add detailed quotas
+
+With the status line enabled, check **Quota details via Keychain** in the
+menu to use hybrid mode. The status line still supplies the menu bar value
+and both main gauges. The engine silently checks Claude's login for extra
+details, even when no recent status line reading is available. Claude Duet
+shows its contribution to the weekly limit. Fable has its own weekly quota.
+Hybrid mode shows all reported products and model quotas, including values
+below 2%. The display settings still apply.
+
+If macOS needs permission, **Authorize quota details…** requests access
+without removing the status line. Only clicking that button can open a
+Keychain dialog. Previously available details stay in memory with a stale
+label for up to 30 minutes after access is lost. Silent retries cannot
+extend this deadline. A successful read replaces them. Signing out, a
+detected session change or unchecking **Quota details via Keychain** clears
+the details. Unchecking it also stops Claude engine polling.
 
 ## Claude Keychain access
 

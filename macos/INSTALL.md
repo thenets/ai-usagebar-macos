@@ -10,7 +10,7 @@ configuration and how it works, see [README.md](README.md).
 | **macOS 13+ (Ventura)** | `MenuBarExtra` + `Gauge` are macOS 13.0 APIs |
 | **Command Line Tools** (for `swiftc`) | `xcode-select --install` |
 | **Rust toolchain** (to build the engine) | [rustup.rs](https://rustup.rs) |
-| **Claude logged in once** | run `claude` once, then choose **Authorize Claude…** in the menu if prompted |
+| **Claude logged in once** | Run `claude` once. The menu bar can use its status line or login Keychain. |
 
 ## Step by step
 
@@ -26,7 +26,6 @@ cd ai-usagebar-macos
 
 ```bash
 cargo install --locked --path .                     # installs ai-usagebar + ai-usagebar-tui to ~/.cargo/bin
-ai-usagebar --vendor anthropic --pretty    # quick smoke test — should print your usage
 ```
 
 ### 3. Log in to Claude once (if you haven't)
@@ -49,9 +48,10 @@ cd macos
 ```
 
 It appears in the menu bar next to the clock (no Dock icon), showing weekly
-usage percentages. Click it for gauges and reset countdowns. If you see
-**Authorize Claude…**, choose it to request Keychain access. You can leave
-the dialog open while you work. Canceling leaves the button available.
+usage percentages. Click it for gauges and reset countdowns. Choose
+**[Use Claude Code status line…](README.md#claude-code-status-line)** to
+read usage from terminal sessions without granting Keychain access.
+For the default detailed source, choose **Authorize Claude…** if prompted.
 
 ### 6. Start automatically at login
 

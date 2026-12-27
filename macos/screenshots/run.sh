@@ -17,7 +17,7 @@ swiftc -parse-as-library -D SECURITY_TESTS "$ROOT/macos/AIUsageBar.swift" "$DIR/
 
 mkdir -p "$ROOT/docs/shots"
 # Arguments override the settings for this process only (NSArgumentDomain).
-"$STAGE/shots" "$ROOT/docs/shots" -binaryPath "$DIR/demo-engine.sh"
+"$STAGE/shots" "$ROOT/docs/shots" -binaryPath "$DIR/demo-engine.sh" -claudeStatusLineEngine ""
 
 iconutil -c iconset "$STAGE/app.app/Contents/Resources/AppIcon.icns" -o "$STAGE/icon.iconset"
 sips -z 512 512 "$STAGE/icon.iconset/icon_512x512.png" --out "$ROOT/docs/icon.png" >/dev/null

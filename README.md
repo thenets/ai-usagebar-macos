@@ -21,6 +21,12 @@ external services.
 ## What you see
 
 - **Menu bar label** — weekly usage percentages by vendor.
+- **Claude without Keychain access** — choose **Use Claude Code status line…**
+  to show weekly and five-hour limits from your terminal sessions.
+  [Setup, freshness and limitations](macos/README.md#claude-code-status-line).
+- **Hybrid mode** — enable **Quota details via Keychain** to add Claude Duet,
+  Fable and other reported quotas while keeping the main percentages on the
+  status line. [How detailed quotas work](macos/README.md#add-detailed-quotas).
 - **Dropdown** — native `Gauge` bars for each window, tinted by severity
   (green → yellow → orange → red at 50/75/90%), with reset countdowns. Plus
   **Refresh now**, **Open TUI**, **Open at Login**, and **Quit**.
@@ -33,7 +39,7 @@ external services.
 | **macOS 13+ (Ventura)** | `MenuBarExtra` + `Gauge` are macOS 13.0 APIs |
 | **Xcode Command Line Tools** (for `swiftc`) | `xcode-select --install` |
 | **Rust toolchain** (to build the engine) | [rustup.rs](https://rustup.rs) |
-| **Claude logged in once** | run `claude` once, then choose **Authorize Claude…** in the menu if prompted |
+| **Claude logged in once** | Run `claude`, then choose **Use Claude Code status line…** or authorize the default Keychain source. |
 
 The command line tools and Rust are only needed to build it yourself.
 
@@ -113,7 +119,7 @@ login and can conflict with refreshes by the CLI. See [the example](config.examp
 | **OpenCode Go** | API key `opencode auth login` stored (`~/.local/share/opencode`), or `OPENCODE_GO_API_KEY` | run `opencode auth login` once |
 | Z.AI / OpenRouter / DeepSeek | API key (env var or `~/.config/ai-usagebar/config.toml`) | set the key |
 
-> The app reads Claude’s login Keychain entry silently. If macOS needs
+> The default Claude source reads the login Keychain entry silently. If macOS needs
 > permission, open the menu and choose **Authorize Claude…**. Select **Always
 > Allow** to let macOS remember your choice for this engine and entry. If
 > [Claude Code resets the permission](https://github.com/anthropics/claude-code/issues/96385)

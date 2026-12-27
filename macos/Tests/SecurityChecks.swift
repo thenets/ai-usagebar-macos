@@ -55,6 +55,7 @@ struct SecurityChecks {
         }
         assert(granted.weekly.pct == 42)
 
+        try testStatusLine(in: temp)
         try fm.setAttributes([.posixPermissions: 0o770], ofItemAtPath: temp.path)
         assert(trustedExecutable(at: link.path) == nil)
 
@@ -90,6 +91,7 @@ struct SecurityChecks {
         testKeychainRequests()
         try testEngineReadings()
         try testCredentialGrace()
+        try testHybridQuotas()
     }
 
     // The parent folder is group-writable here (0o770, set above), as
@@ -124,6 +126,100 @@ struct SecurityChecks {
         try fm.removeItem(at: engine)
         try fm.createSymbolicLink(atPath: engine.path, withDestinationPath: "/usr/bin/true")
         assert(found() == nil)
+    }
+
+    static func testStatusLine(in folder: URL) throws {
+        assert(ClaudeSource.statusLine.backgroundRequests == [.poll("openai")])
+        assert(ClaudeSource.keychain.backgroundRequests == [.poll("anthropic"), .poll("openai")])
+        let fm = FileManager.default
+        let sample = folder.appendingPathComponent("sample.json")
+        let data = Data(#"{"observed_at":100,"seven_day":{"used_percentage":41.7,"resets_at":5000},"five_hour":{"used_percentage":0,"resets_at":200}}"#.utf8)
+        func read(_ time: Int) -> ClaudeStatus? {
+            ClaudeStatus.read(from: sample, now: Date(timeIntervalSince1970: Double(time)))
+        }
+        func write(_ input: Data) throws {
+            try input.write(to: sample)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sample.path)
+        }
+        assert(read(100) == nil)
+        try write(data)
+        assert(read(99) == nil)
+        assert(read(100)?.weekly == Window(pct: 42, reset: "1h 21m"))
+        assert(read(100)?.fiveHour == Window(pct: 0, reset: "1m"))
+        assert(read(100)?.nextChange.timeIntervalSince1970 == 200)
+        assert(read(200)?.fiveHour == nil)
+        assert(read(200)?.menuEntry == MenuBarEntry(vendor: "anthropic", pct: 42, disconnected: false))
+        assert(read(1899)?.nextChange.timeIntervalSince1970 == 1900)
+        assert(read(1900) == nil)
+        try write(Data(#"{"observed_at":100,"five_hour":{"used_percentage":75,"resets_at":201}}"#.utf8))
+        assert(read(200)?.fiveHour?.pct == 75)
+        assert(read(200)?.menuEntry == nil)
+        assert(read(201) == nil)
+        for invalid in [
+            "{}", "invalid", #"{"observed_at":100,"seven_day":{"used_percentage":101,"resets_at":500}}"#,
+            #"{"observed_at":100,"seven_day":{"used_percentage":true,"resets_at":500}}"#,
+            String(repeating: " ", count: 4096) + String(decoding: data, as: UTF8.self),
+        ] {
+            try write(Data(invalid.utf8))
+            assert(read(100) == nil)
+        }
+        try write(data)
+        let alias = folder.appendingPathComponent("alias")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: sample)
+        assert(ClaudeStatus.read(from: alias, now: Date(timeIntervalSince1970: 100)) == nil)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: sample.path)
+        assert(read(100) == nil)
+
+        // Verify the original multiline shell program still sees stdin once,
+        // including when the user moves or uninstalls the helper.
+        let engine = folder.appendingPathComponent("AI Bar's $helper")
+        try Data("#!/bin/sh\n[ \"$1\" = --claude-statusline-passthrough ] || exit 1\n/bin/cat\n".utf8).write(to: engine)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: engine.path)
+        let setup = ClaudeStatusSetup(executable: engine.path)
+        assert(setup.supportsFilter())
+        assert(!ClaudeStatusSetup(executable: "/Volumes/AI Usage Bar/AI Usage Bar.app/Contents/MacOS/ai-usagebar").isInstalled())
+        let settings = folder.appendingPathComponent("settings.json")
+        let existing = Data(#"{"other":{"keep":true},"statusLine":{"type":"command","padding":4,"command":"input=$(/bin/cat)\nprintf '<%s>' \"$input\" # end"}}"#.utf8)
+        try existing.write(to: settings)
+        try setup.update(at: settings, enable: true)
+        let wrapped = try Data(contentsOf: settings)
+        let again = try setup.edited(wrapped, enable: true)
+        assert(again == wrapped)
+        let root = try JSONSerialization.jsonObject(with: wrapped) as! [String: Any]
+        let line = root["statusLine"] as! [String: Any]
+        assert(line["padding"] as? Int == 4)
+        for state in ["current", "downgraded", "removed"] {
+            if state == "downgraded" {
+                try Data("#!/bin/sh\nexit 2\n".utf8).write(to: engine)
+                assert(!setup.supportsFilter())
+            }
+            if state == "removed" { try fm.removeItem(at: engine) }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", line["command"] as! String]
+            process.environment = ["PATH": systemPath]
+            let input = Pipe(), output = Pipe()
+            process.standardInput = input
+            process.standardOutput = output
+            try process.run()
+            try input.fileHandleForWriting.write(contentsOf: Data("test $(echo)".utf8))
+            try input.fileHandleForWriting.close()
+            let result = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            assert(process.terminationStatus == 0 && result == Data("<test $(echo)>".utf8))
+        }
+        try setup.update(at: settings, enable: false)
+        let restored = try Data(contentsOf: settings)
+        assert(restored == existing)
+        let empty = Data("{}".utf8)
+        let standalone = try setup.edited(empty, enable: true)
+        let removed = try setup.edited(standalone, enable: false)
+        let document = try JSONSerialization.jsonObject(with: removed) as? [String: Any]
+        assert(document?.isEmpty == true)
+        for bad in ["invalid", #"{"statusLine":{"type":"unrecognized"}}"#] {
+            assert((try? setup.edited(Data(bad.utf8), enable: true)) == nil)
+        }
+        assert((try? setup.update(at: alias, enable: true)) == nil)
     }
 
     static func testKeychainRequests() {
@@ -240,6 +336,83 @@ struct SecurityChecks {
         readings.expire(at: firstReceived + .seconds(60))
         assert(readings.snapshots.isEmpty)
         assert(readings.nextExpiry == nil)
+    }
+
+    static func testHybridQuotas() throws {
+        let requests = ClaudeSource.hybrid.backgroundRequests
+        assert(requests == [.poll("anthropic"), .poll("openai")])
+        assert(requests.first?.arguments == ["--vendor", "anthropic", "--json", "--keychain", "silent"])
+        assert(!requests.contains(.authorizeClaude))
+        let start = ContinuousClock().now
+        let claude = "anthropic"
+        var readings = UsageReadings(claudeSource: .hybrid)
+        func update(_ reading: EngineReading, at seconds: Int) {
+            readings.apply(reading, vendor: claude, receivedAt: start + .seconds(seconds), interval: 30)
+            // The engine weekly value must never enter the menu or main panel.
+            assert(readings.snapshots[claude] == nil)
+            assert(readings.menuBarEntries.allSatisfy { $0.vendor != claude })
+        }
+
+        let payload: [String: Any] = [
+            "vendor": claude, "session_verified": true, "stale": false,
+            "snapshot": [
+                "weekly": ["utilization_pct": 99],
+                "sonnet": ["utilization_pct": 12],
+                "fable": ["utilization_pct": 1],
+                "model_quotas": [["name": "Fable", "window": ["utilization_pct": 1]]],
+                "weekly_breakdown": [["key": "claude_duet", "name": "Claude Duet", "limit_pct": 1, "share_pct": 2]],
+            ],
+        ]
+        let live = EngineReading.decode(try JSONSerialization.data(withJSONObject: payload), vendor: claude)
+        let denied = EngineReading.decode(Data(#"{"clear_snapshot":true,"keychain_required":true}"#.utf8), vendor: claude)
+        update(denied, at: 0)
+        assert(readings.needsClaudeAccess && readings.claudeDetails == nil && readings.nextExpiry == nil)
+        update(live, at: 1)
+        let details = readings.claudeDetails
+        assert(details?.weeklyBreakdown.first?.name == "Claude Duet")
+        assert(details?.weeklyBreakdown.first?.limitPct == 1 && details?.fable?.pct == 1)
+        assert(!readings.needsClaudeAccess && !readings.detailsAreStale)
+
+        update(denied, at: 10)
+        assert(readings.needsClaudeAccess && readings.detailsAreStale && readings.claudeDetails == details)
+        update(denied, at: 1809)
+        assert(readings.claudeDetails == details && readings.nextExpiry == start + .seconds(1810))
+        readings.expire(at: start + .seconds(1810))
+        assert(readings.claudeDetails == nil && readings.needsClaudeAccess && !readings.detailsAreStale)
+        update(live, at: 1811)
+        update(denied, at: 1812)
+        update(live, at: 1813)
+        assert(readings.claudeDetails == details && !readings.needsClaudeAccess && !readings.detailsAreStale)
+        assert(readings.nextExpiry == start + .seconds(1873))
+
+        for error in [EngineReading.credentialsError, .unavailable("Session changed")] {
+            update(live, at: 1814)
+            update(denied, at: 1815)
+            update(error, at: 1816)
+            assert(readings.claudeDetails == nil && readings.nextExpiry == nil && !readings.needsClaudeAccess)
+        }
+
+        // An upstream network fallback keeps its original 120-second limit.
+        guard case .snapshot(let snapshot, _) = live else { preconditionFailure() }
+        update(.snapshot(snapshot, staleAge: 110), at: 1820)
+        update(denied, at: 1821)
+        assert(readings.detailsAreStale && readings.nextExpiry == start + .seconds(1830))
+        readings.expire(at: start + .seconds(1830))
+        assert(readings.claudeDetails == nil)
+
+        let codex = EngineReading.decode(Data(#"{"vendor":"openai","stale":false,"snapshot":{"weekly":{"utilization_pct":27}}}"#.utf8), vendor: "openai")
+        readings.apply(codex, vendor: "openai", receivedAt: start + .seconds(1840), interval: 30)
+        update(live, at: 1840)
+        readings.switchClaude(to: .statusLine)
+        update(live, at: 1841)
+        update(denied, at: 1842)
+        assert(readings.claudeDetails == nil && !readings.needsClaudeAccess)
+        readings.switchClaude(to: .keychain)
+        readings.apply(live, vendor: claude, receivedAt: start + .seconds(1843), interval: 30)
+        assert(readings.snapshots[claude]?.weekly.pct == 99)
+        readings.switchClaude(to: .hybrid)
+        assert(readings.menuBarEntries == [MenuBarEntry(vendor: "openai", pct: 27, disconnected: false)])
+        assert(readings.snapshots[claude] == nil && readings.claudeDetails == nil)
     }
 
     static func testCredentialGrace() throws {

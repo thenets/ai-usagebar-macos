@@ -13,6 +13,10 @@ This plan covers the Swift launcher, the Rust usage engine and the release proce
 
 Each provider has a separate `allow_token_refresh` setting. Enabling it permits writes to the shared login. A CLI can change the credential store between the final comparison and write because the two programs do not share a lock. Keep the default for read-only access.
 
+The optional [Claude Code status line](macos/README.md#claude-code-status-line) bypasses Claude authentication in the menu bar. Its filter forwards Claude's full status line input only to the existing terminal command. It stores only percentages, reset times and observation time in a private file at `~/Library/Caches/org.thenets.ai-usagebar-macos/claude-statusline.json`. It cannot verify the active account. A sign-out or account switch can leave the previous observation visible for up to 30 minutes. The file can remain on disk after expiry. Remove it when retiring an account.
+
+The optional **Quota details via Keychain** setting adds silent Claude engine reads to status line mode. Only **Authorize quota details…** can request an interactive read in this mode. A Keychain permission failure can leave previously displayed quota details in memory for up to 30 minutes, marked stale. A detected session change or rejected login clears them. The status line has no account identifier to compare with the engine login, so the two sources may reflect different accounts when using multiple profiles. Turn off the setting to stop detailed reads and discard the in-memory details.
+
 ## 2. Limit background activity
 
 - [x] Reuse fresh snapshots and display labels before loading credentials. Keep file-backed OAuth profiles and the Claude Keychain cache separate. Reject snapshots older than a changed credential file. Limit stale fallback to seven days.
@@ -22,7 +26,7 @@ Each provider has a separate `allow_token_refresh` setting. Enabling it permits 
 - [x] Check the credential source before cache reuse and after OAuth requests. Invalidate snapshots, plan labels and cooldowns when the session changes. Discard cached usage after HTTP 401 or 403.
 - [x] Clear detailed readings on a failed poll. Limit cached fallback snapshots to verified sessions and data under two minutes old. Clear all readings on engine replacement and ignore terminal results from superseded configurations.
 
-After a credential failure, including a missing login after sign-out, the menu bar can retain the last visible weekly percentage for up to 30 minutes. A badge marks it as disconnected. This value lives only in memory and may belong to the previous login if credentials were replaced between polls. An explicit session change reported during a request clears it immediately. Quitting the app also clears it.
+For engine-backed totals, a credential failure, including a missing login after sign-out, can leave the last visible weekly percentage in the menu bar for up to 30 minutes. A badge marks it as disconnected. This value lives only in memory and may belong to the previous login if credentials were replaced between polls. An explicit session change reported during a request clears it immediately. Quitting the app also clears it.
 
 Sign-out takes effect on the next poll. OAuth checks compare file identity and timestamps or the Keychain entry’s account and date metadata. The engine defers Keychain results from the current second because the dates have one-second precision. These checks detect local changes but cannot detect remote revocation until a live request fails. API-key caches use a SHA-256 digest of the resolved key as a local marker. Treat the marker and cached usage as private.
 

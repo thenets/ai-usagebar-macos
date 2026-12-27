@@ -12,8 +12,8 @@
 // Run:    ./ai-usagebar-menubar &      (or ./install-agent.sh for login start)
 // macOS:  13+ (Ventura) — MenuBarExtra + Gauge are 13.0 APIs.
 //
-// First, on the Mac: run `claude` once so the OAuth creds land in the login
-// Keychain — ai-usagebar reads them there (src/anthropic/keychain.rs).
+// Claude can supplement status line totals with silent engine quota reads.
+// Codex always uses the normal engine.
 
 import SwiftUI
 import AppKit
@@ -74,13 +74,21 @@ struct Snapshot: Equatable {
     let plan: String
     let weekly: Window
     let monthly: Window?
-    let sonnet: Window?
-    let fable: Window?
-    let modelQuotas: [ModelQuota]
-    let weeklyBreakdown: [Share]
-    let extra: Extra?
+    let details: Details
     let codeReview: Window?
     let creditBalance: String?
+    // Deliberately excludes the engine's primary percentages and plan.
+    struct Details: Equatable {
+        let sonnet: Window?
+        let fable: Window?
+        let modelQuotas: [ModelQuota]
+        let weeklyBreakdown: [Share]
+        let extra: Extra?
+
+        var hasQuotas: Bool {
+            sonnet != nil || fable != nil || !modelQuotas.isEmpty || !weeklyBreakdown.isEmpty
+        }
+    }
     struct ModelQuota: Equatable, Identifiable {
         var id: String { name }
         let name: String
@@ -120,7 +128,10 @@ func countdown(_ iso: String?) -> String {
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     let date = formatter.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
     guard let date else { return "" }
-    let seconds = max(0, Int(date.timeIntervalSinceNow))
+    return countdown(seconds: max(0, Int(date.timeIntervalSinceNow)))
+}
+
+private func countdown(seconds: Int) -> String {
     let days = seconds / 86400
     let hours = (seconds % 86400) / 3600
     let minutes = (seconds % 3600) / 60
@@ -176,13 +187,71 @@ private func parseSnapshot(_ snap: [String: Any], vendor: String) -> Snapshot? {
                     plan: snap["plan"] as? String ?? "",
                     weekly: weekly,
                     monthly: window(snap["monthly"] as? [String: Any]),
-                    sonnet: window(snap["sonnet"] as? [String: Any]),
-                    fable: window(snap["fable"] as? [String: Any]),
-                    modelQuotas: modelQuotas,
-                    weeklyBreakdown: weeklyBreakdown,
-                    extra: extra,
+                    details: .init(sonnet: window(snap["sonnet"] as? [String: Any]),
+                                   fable: window(snap["fable"] as? [String: Any]),
+                                   modelQuotas: modelQuotas,
+                                   weeklyBreakdown: weeklyBreakdown,
+                                   extra: extra),
                     codeReview: window(snap["code_review"] as? [String: Any]),
                     creditBalance: creditBalanceCleaned)
+}
+
+// Claude Code supplies independent windows on stdin to the status line.
+// Only the Rust filter sees that input. The app reads its small numeric export.
+struct ClaudeStatus: Equatable {
+    static let cache = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/org.thenets.ai-usagebar-macos/claude-statusline.json")
+
+    let observedAt: Date
+    let weekly: Window?
+    let fiveHour: Window?
+    let nextChange: Date
+
+    var menuEntry: MenuBarEntry? {
+        guard let weekly, weekly.pct >= MenuBarEntry.minimumPercent else { return nil }
+        return MenuBarEntry(vendor: "anthropic", pct: weekly.pct, disconnected: false)
+    }
+
+    private struct Export: Decodable {
+        struct Limit: Decodable {
+            let usedPercentage: Double
+            let resetsAt: Int64
+        }
+        let observedAt: Int64
+        let sevenDay: Limit?
+        let fiveHour: Limit?
+    }
+
+    static func read(from file: URL, now: Date) -> Self? {
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+              (1...4096).contains(info.st_size) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: Int(info.st_size))
+        guard Darwin.read(fd, &bytes, bytes.count) == bytes.count else { return nil }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let export = try? decoder.decode(Export.self, from: Data(bytes)) else { return nil }
+        let observed = Date(timeIntervalSince1970: Double(export.observedAt))
+        var next = observed.addingTimeInterval(30 * 60)
+        guard observed <= now, now < next else { return nil }
+
+        func window(_ limit: Export.Limit?) -> Window? {
+            guard let limit, (0...100).contains(limit.usedPercentage) else { return nil }
+            let reset = Date(timeIntervalSince1970: Double(limit.resetsAt))
+            guard reset > now, reset <= Date.distantFuture else { return nil }
+            next = min(next, reset)
+            return Window(pct: Int(limit.usedPercentage.rounded()),
+                          reset: countdown(seconds: Int(reset.timeIntervalSince(now))))
+        }
+        let weekly = window(export.sevenDay)
+        let fiveHour = window(export.fiveHour)
+        guard weekly != nil || fiveHour != nil else { return nil }
+        return Self(observedAt: observed, weekly: weekly, fiveHour: fiveHour, nextChange: next)
+    }
 }
 
 enum EngineReading: Equatable {
@@ -364,6 +433,148 @@ func resolveBinary(_ name: String, configuredPath: String = "",
     return nil
 }
 
+// Opt-in only. Store the helper path in defaults, never a copy of the user's
+// settings. The original shell program remains inside the reversible wrapper.
+struct ClaudeStatusSetup {
+    static let preference = "claudeStatusLineEngine"
+    static let detailsPreference = "claudeStatusLineDetails"
+    static let settings = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".claude/settings.json")
+    enum SetupError: Error { case unsupported, changed, unsafePath, incompatibleHelper }
+    let executable: String
+
+    // This command outlives the app. Never pin a mounted image or an App
+    // Translocation path in Claude's settings. Allow the installed bundle
+    // or a local engine with the normal ownership checks on every ancestor.
+    func isInstalled(in bundle: URL = Bundle.main.bundleURL) -> Bool {
+        if bundle.deletingLastPathComponent().path == "/Applications",
+           bundledExecutable("ai-usagebar", in: bundle) == executable { return true }
+        return !executable.hasPrefix("/Volumes/") && !executable.contains("/AppTranslocation/")
+            && trustedExecutable(at: executable) == executable
+    }
+
+    // Pre-1.1 engines reject the filter flag before consuming stdin. Probe
+    // with no limits, so setup cannot write a sample or access a login.
+    func supportsFilter() -> Bool {
+        let probe = Data("{}\n".utf8)
+        let process = Process()
+        let input = Pipe(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["--claude-statusline-passthrough"]
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do {
+            try input.fileHandleForWriting.write(contentsOf: probe)
+            try input.fileHandleForWriting.close()
+            try process.run()
+        } catch { return false }
+        let result = readEngineOutput(from: output.fileHandleForReading.fileDescriptor,
+                                      before: .now() + .seconds(2), limit: probe.count)
+        if result == nil && process.isRunning { process.terminate() }
+        return result == probe
+    }
+
+    private var helper: String {
+        "'" + executable.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+    private var standalone: String {
+        "if [ -x \(helper) ]; then \(helper) --claude-statusline; fi"
+    }
+    private var legacyPrefix: String {
+        "if [ -x \(helper) ]; then \(helper) --claude-statusline-passthrough; else /bin/cat; fi | (\n"
+    }
+    private var prefix: String {
+        // A downgrade can replace the installed engine after the probe.
+        "if [ -x \(helper) ]; then \(helper) --claude-statusline-passthrough 2>/dev/null || /bin/cat; else /bin/cat; fi | (\n"
+    }
+
+    func edited(_ data: Data, enable: Bool) throws -> Data {
+        guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw SetupError.unsupported
+        }
+        if let existing = root["statusLine"] {
+            guard var line = existing as? [String: Any], line["type"] as? String == "command",
+                  let original = line["command"] as? String,
+                  !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw SetupError.unsupported
+            }
+            let replacement: String?
+            if enable {
+                if original == standalone || (original.hasPrefix(prefix) && original.hasSuffix("\n)")) { return data }
+                guard !original.contains("--claude-statusline") else { throw SetupError.changed }
+                replacement = prefix + original + "\n)"
+            } else if original == standalone && line.count == 2 {
+                replacement = nil
+            } else if let wrapper = [prefix, legacyPrefix].first(where: { original.hasPrefix($0) }),
+                      original.hasSuffix("\n)") {
+                replacement = String(original.dropFirst(wrapper.count).dropLast(2))
+            } else {
+                // Never undo a replacement command or remove another integration.
+                guard !original.contains("--claude-statusline") else { throw SetupError.changed }
+                return data
+            }
+            if let replacement {
+                line["command"] = replacement
+                root["statusLine"] = line
+                // Preserve formatting and order when the command has the usual JSON encoding.
+                let options: JSONSerialization.WritingOptions = [.fragmentsAllowed, .withoutEscapingSlashes]
+                let old = try JSONSerialization.data(withJSONObject: original, options: options)
+                if let range = data.range(of: old) {
+                    var result = data
+                    result.replaceSubrange(range, with: try JSONSerialization.data(withJSONObject: replacement, options: options))
+                    if let decoded = try JSONSerialization.jsonObject(with: result) as? NSDictionary,
+                       decoded.isEqual(root as NSDictionary) { return result }
+                }
+            } else {
+                root.removeValue(forKey: "statusLine")
+            }
+        } else {
+            guard enable else { return data }
+            root["statusLine"] = ["type": "command", "command": standalone]
+        }
+        return try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) + Data([10])
+    }
+
+    func update(at url: URL, enable: Bool) throws {
+        let folder = url.deletingLastPathComponent()
+        if enable {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        var info = stat()
+        guard lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_uid == geteuid(), info.st_mode & 0o022 == 0, hasProtectedACL(at: folder.path) else {
+            throw SetupError.unsafePath
+        }
+        func current() throws -> Data? {
+            if lstat(url.path, &info) != 0 {
+                if errno == ENOENT { return nil }
+                throw SetupError.unsafePath
+            }
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+                  info.st_mode & 0o022 == 0, info.st_size <= 4_194_304, hasProtectedACL(at: url.path) else {
+                throw SetupError.unsafePath
+            }
+            return try Data(contentsOf: url)
+        }
+        let original = try current()
+        let input = original ?? Data("{}".utf8)
+        let output = try edited(input, enable: enable)
+        guard input != output else { return }
+        let temporary = folder.appendingPathComponent(".usagebar-\(UUID().uuidString)")
+        let fd = open(temporary.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw SetupError.unsafePath }
+        defer { unlink(temporary.path) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: output)
+        try handle.close()
+        guard try current() == original, rename(temporary.path, url.path) == 0 else {
+            throw SetupError.changed
+        }
+    }
+}
+
 struct UsageEngine: Equatable {
     let executable: String
     private let device: dev_t
@@ -417,6 +628,14 @@ func readEngineOutput(from fd: Int32, before deadline: DispatchTime, limit: Int)
         if count == 0 { return output }
         guard count > 0, count <= limit - output.count else { return nil }
         output.append(contentsOf: chunk.prefix(count))
+    }
+}
+
+enum ClaudeSource {
+    case keychain, statusLine, hybrid
+
+    var backgroundRequests: [EngineRequest] {
+        self == .statusLine ? [.poll("openai")] : [.poll("anthropic"), .poll("openai")]
     }
 }
 
@@ -554,14 +773,32 @@ struct MenuBarEntry: Equatable {
     }
 }
 
-// A vendor has at most one deadline, for either a snapshot or a menu-bar
-// percentage. Never retain the full snapshot across a credential failure.
+// Each engine result has one destination and at most one deadline. Hybrid
+// details never enter the snapshots or held menu-bar percentages.
 struct UsageReadings {
+    private(set) var claudeSource: ClaudeSource
+    private(set) var claudeDetails: Snapshot.Details?
+    private(set) var detailsAreStale = false
     private(set) var snapshots: [String: Snapshot] = [:]
     private(set) var failures: [String: String] = [:]
     private(set) var needsClaudeAccess = false
     private var heldPercentages: [String: Int] = [:]
     private var expirations: [String: ContinuousClock.Instant] = [:]
+
+    init(claudeSource: ClaudeSource = .keychain) {
+        self.claudeSource = claudeSource
+    }
+
+    mutating func switchClaude(to source: ClaudeSource) {
+        claudeSource = source
+        claudeDetails = nil
+        detailsAreStale = false
+        needsClaudeAccess = false
+        snapshots["anthropic"] = nil
+        failures["anthropic"] = nil
+        heldPercentages["anthropic"] = nil
+        expirations["anthropic"] = nil
+    }
 
     var nextExpiry: ContinuousClock.Instant? { expirations.values.min() }
     var menuBarEntries: [MenuBarEntry] {
@@ -576,7 +813,14 @@ struct UsageReadings {
     mutating func apply(_ reading: EngineReading, vendor: String,
                         receivedAt: ContinuousClock.Instant, interval: Double) {
         expire(at: receivedAt)
-        if vendor == "anthropic" { needsClaudeAccess = reading == .keychainRequired }
+        if vendor == "anthropic" {
+            guard claudeSource != .statusLine else { return }
+            needsClaudeAccess = reading == .keychainRequired
+            if claudeSource == .hybrid {
+                applyDetails(reading, receivedAt: receivedAt, interval: interval)
+                return
+            }
+        }
         switch reading {
         case .snapshot(let snapshot, _):
             heldPercentages.removeValue(forKey: vendor)
@@ -602,8 +846,41 @@ struct UsageReadings {
         }
     }
 
+    private mutating func applyDetails(_ reading: EngineReading,
+                                       receivedAt: ContinuousClock.Instant, interval: Double) {
+        let vendor = "anthropic"
+        switch reading {
+        case .snapshot(let snapshot, let staleAge):
+            claudeDetails = snapshot.details
+            detailsAreStale = staleAge != nil
+            failures[vendor] = nil
+            expirations[vendor] = receivedAt + reading.validFor(refreshInterval: interval)
+        case .keychainRequired:
+            failures[vendor] = "Quota details need Keychain access."
+            // A retry cannot extend grace, including for an already stale
+            // engine fallback that has a shorter verified lifetime.
+            if claudeDetails != nil && !detailsAreStale {
+                detailsAreStale = true
+                expirations[vendor] = receivedAt + .seconds(30 * 60)
+            }
+        case .credentialsError, .unavailable:
+            // Sign-out, rejected credentials and session changes are distinct
+            // from losing permission to read the Keychain item.
+            claudeDetails = nil
+            detailsAreStale = false
+            expirations[vendor] = nil
+            failures[vendor] = reading == .credentialsError
+                ? "Sign in to Claude to see quota details." : "Claude quota details are unavailable."
+        }
+    }
+
     mutating func expire(at now: ContinuousClock.Instant) {
         for (vendor, expiry) in expirations where expiry <= now {
+            if vendor == "anthropic", claudeSource == .hybrid {
+                claudeDetails = nil
+                detailsAreStale = false
+                if !needsClaudeAccess { failures[vendor] = "Claude quota details have expired." }
+            }
             heldPercentages.removeValue(forKey: vendor)
             if snapshots.removeValue(forKey: vendor) != nil {
                 failures[vendor] = "\(vendorDisplayName(vendor)) usage has expired."
@@ -618,9 +895,22 @@ struct UsageReadings {
 final class UsageModel: ObservableObject {
     static let shared = UsageModel()
 
-    @Published private var readings = UsageReadings()
+    @Published private var readings: UsageReadings
+    var claudeDetails: Snapshot.Details? { readings.claudeDetails }
+    var detailsAreStale: Bool { readings.detailsAreStale }
+    var detailsFailure: String? { readings.failures["anthropic"] }
     var snapshots: [String: Snapshot] { readings.snapshots }
-    var menuBarEntries: [MenuBarEntry] { readings.menuBarEntries }
+    var menuBarEntries: [MenuBarEntry] {
+        guard let entry = status?.menuEntry else { return readings.menuBarEntries }
+        return [entry] + readings.menuBarEntries
+    }
+    @Published private(set) var status: ClaudeStatus?
+    private var statusHelper: String
+    private let statusFile: URL
+    var usesStatusLine: Bool { readings.claudeSource != .keychain }
+    var usesHybrid: Bool { readings.claudeSource == .hybrid }
+    private var claudeGeneration = UUID()
+    private var statusTask: Task<Void, Never>?
     @Published private(set) var errorText: String?
 
     private var timer: Timer?
@@ -633,7 +923,15 @@ final class UsageModel: ObservableObject {
     var authorizingClaude: Bool { polls.pending["anthropic"] == .authorizeClaude }
     var claudeBusy: Bool { polls.pending["anthropic"] != nil }
     private var expirationTask: Task<Void, Never>?
-    private let vendors = ["anthropic", "openai"]
+
+    init(statusHelper: String = DEF.string(forKey: ClaudeStatusSetup.preference) ?? "",
+         includeDetails: Bool = DEF.bool(forKey: ClaudeStatusSetup.detailsPreference),
+         statusFile: URL = ClaudeStatus.cache) {
+        self.statusHelper = statusHelper
+        self.statusFile = statusFile
+        readings = UsageReadings(claudeSource: statusHelper.isEmpty ? .keychain
+            : (includeDetails ? .hybrid : .statusLine))
+    }
 
     func start() {
         guard !started else { return }
@@ -667,11 +965,80 @@ final class UsageModel: ObservableObject {
     }
 
     func refresh() {
-        run(vendors.map(EngineRequest.poll))
+        if usesStatusLine { refreshStatus() }
+        run(readings.claudeSource.backgroundRequests)
+    }
+
+    func refreshStatus() {
+        guard usesStatusLine else { return }
+        statusTask?.cancel()
+        statusTask = Task { [weak self, statusFile] in
+            let result = await Task.detached(priority: .utility) {
+                ClaudeStatus.read(from: statusFile, now: Date())
+            }.value
+            guard !Task.isCancelled else { return }
+            self?.status = result
+            // Re-evaluate at either window's reset and at the observation's
+            // deadline, even when the normal refresh interval is longer.
+            if let result {
+                try? await Task.sleep(for: .seconds(max(0, result.nextChange.timeIntervalSinceNow)))
+                if !Task.isCancelled { self?.refreshStatus() }
+            }
+        }
+    }
+
+    func switchClaudeSource() {
+        let enable = !usesStatusLine
+        let alert = NSAlert()
+        alert.messageText = enable ? "Use Claude Code’s status line?" : "Use Claude’s Keychain login?"
+        alert.informativeText = enable
+            ? "AI Usage Bar will update ~/.claude/settings.json and keep your existing status line output. It saves only usage percentages and times. Claude updates while you use the terminal."
+            : "AI Usage Bar will remove its status line integration from ~/.claude/settings.json and resume polling Claude. You may need to authorize Keychain access."
+        alert.addButton(withTitle: enable ? "Use Status Line" : "Use Keychain")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            updateEngine()
+            guard let path = enable ? engine?.executable : statusHelper else {
+                throw ClaudeStatusSetup.SetupError.unsafePath
+            }
+            let setup = ClaudeStatusSetup(executable: path)
+            if enable && !(setup.isInstalled() && setup.supportsFilter()) {
+                throw ClaudeStatusSetup.SetupError.incompatibleHelper
+            }
+            try setup.update(at: ClaudeStatusSetup.settings, enable: enable)
+            statusHelper = enable ? path : ""
+            DEF.set(statusHelper, forKey: ClaudeStatusSetup.preference)
+            statusTask?.cancel()
+            status = nil
+            changeClaudeSource(to: enable ? .statusLine : .keychain)
+        } catch {
+            let failure = NSAlert()
+            failure.messageText = "Couldn’t switch Claude sources"
+            if case ClaudeStatusSetup.SetupError.incompatibleHelper = error {
+                failure.informativeText = "Move AI Usage Bar to Applications and open it there. If you use a custom engine, update it or clear the binary path in Settings."
+            } else {
+                failure.informativeText = "Check the engine path and ~/.claude/settings.json. The file must be writable, valid JSON with a supported status line command."
+            }
+            failure.runModal()
+        }
+    }
+
+    func toggleClaudeDetails() {
+        guard usesStatusLine, !authorizingClaude else { return }
+        changeClaudeSource(to: usesHybrid ? .statusLine : .hybrid)
+    }
+
+    private func changeClaudeSource(to source: ClaudeSource) {
+        claudeGeneration = UUID()
+        readings.switchClaude(to: source)
+        DEF.set(source == .hybrid, forKey: ClaudeStatusSetup.detailsPreference)
+        expireSnapshots()
+        refresh()
     }
 
     func authorizeClaude() {
-        guard needsClaudeAccess else { return }
+        guard readings.claudeSource != .statusLine, needsClaudeAccess else { return }
         run([.authorizeClaude])
     }
 
@@ -682,6 +1049,7 @@ final class UsageModel: ObservableObject {
             return
         }
         let generation = engineGeneration
+        let sourceGeneration = claudeGeneration
         for request in requests {
             // Don't transfer an authorization click to a replacement executable.
             if request == .authorizeClaude && !needsClaudeAccess { continue }
@@ -692,7 +1060,8 @@ final class UsageModel: ObservableObject {
                 let reading = readUsage(from: engine.executable, request: request)
                 let receivedAt = ContinuousClock().now
                 Task { @MainActor in
-                    self?.finish(reading, vendor: vendor, generation: generation, receivedAt: receivedAt)
+                    self?.finish(reading, vendor: vendor, generation: generation,
+                                 sourceGeneration: sourceGeneration, receivedAt: receivedAt)
                 }
             }
         }
@@ -705,17 +1074,21 @@ final class UsageModel: ObservableObject {
         binaryPath = path
         engine = selected
         engineGeneration = UUID()
-        readings = UsageReadings()
+        readings = UsageReadings(claudeSource: readings.claudeSource)
         errorText = nil
         expirationTask?.cancel()
     }
 
-    private func finish(_ reading: EngineReading, vendor: String, generation: UUID,
+    private func finish(_ reading: EngineReading, vendor: String, generation: UUID, sourceGeneration: UUID,
                         receivedAt: ContinuousClock.Instant) {
         polls.finish(vendor)
         updateEngine()
         guard generation == engineGeneration else {
             refresh()
+            return
+        }
+        if vendor == "anthropic", sourceGeneration != claudeGeneration {
+            if readings.claudeSource != .statusLine { run([.poll(vendor)]) }
             return
         }
         let interval = refreshInterval(DEF.double(forKey: "interval"))
@@ -725,7 +1098,9 @@ final class UsageModel: ObservableObject {
 
     private func expireSnapshots() {
         readings.expire(at: ContinuousClock().now)
-        errorText = snapshots.isEmpty && polls.pending.isEmpty ? vendors.compactMap { readings.failures[$0] }.last : nil
+        let primary = usesStatusLine ? ["openai"] : ["anthropic", "openai"]
+        errorText = snapshots.isEmpty && primary.allSatisfy { polls.pending[$0] == nil }
+            ? primary.compactMap { readings.failures[$0] }.last : nil
 
         expirationTask?.cancel()
         guard let next = readings.nextExpiry else { return }
@@ -748,7 +1123,7 @@ struct MenuBarLabel: View {
                 Image(nsImage: Self.compactStatusImage(entries))
                     .renderingMode(.template)
                     .accessibilityLabel(entries.map(\.accessibilityLabel).joined(separator: ", "))
-            } else if model.snapshots.isEmpty {
+            } else if model.snapshots.isEmpty && model.status == nil {
                 HStack(spacing: 4) {
                     Image(systemName: "gauge.with.dots.needle.50percent")
                     Text(model.errorText != nil ? "⚠" : "…")
@@ -863,6 +1238,7 @@ struct WindowRow: View {
 struct BreakdownSection: View {
     let rows: [Snapshot.Share]
     let fable: Window?
+    let stale: Bool
     let tint: (Int) -> Color
 
     private func bar(_ name: String, pct: Int) -> some View {
@@ -893,7 +1269,7 @@ struct BreakdownSection: View {
             }
             // Fable has its own weekly limit and doesn't contribute to the product sum.
             if let fable {
-                let reset = fable.reset.isEmpty ? "" : " · resets in \(fable.reset)"
+                let reset = stale || fable.reset.isEmpty ? "" : " · resets in \(fable.reset)"
                 bar("Fable quota", pct: fable.pct)
                     .help("\(fable.pct)% of Fable’s weekly limit\(reset)")
             }
@@ -928,14 +1304,55 @@ struct UsagePopover: View {
         }
         .padding(14)
         .frame(width: 300)
-        .onAppear { loginEnabled = LoginItem.isEnabled }
+        .onAppear {
+            loginEnabled = LoginItem.isEnabled
+            model.refreshStatus()
+        }
     }
 
     @ViewBuilder private var content: some View {
         let vendors = model.snapshots.keys.sorted()
         let disconnected = model.menuBarEntries.filter(\.disconnected)
+        if model.usesStatusLine {
+            HStack {
+                Text("Claude").font(.headline)
+                Spacer()
+                if let status = model.status {
+                    Text("Status line · \(status.observedAt, style: .time)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let status = model.status {
+                if showWeekly, let weekly = status.weekly {
+                    WindowRow(name: "Weekly (7d)", pct: weekly.pct, value: "\(weekly.pct)%",
+                              reset: weekly.reset, tint: tint(weekly.pct))
+                }
+                if let short = status.fiveHour {
+                    WindowRow(name: "Session (5h)", pct: short.pct, value: "\(short.pct)%",
+                              reset: short.reset, tint: tint(short.pct))
+                }
+            } else {
+                Text("Waiting for usage from Claude Code. Send a message in the terminal to update the status line.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if model.usesHybrid {
+                if let details = model.claudeDetails, details.hasQuotas || (showExtra && details.extra != nil) {
+                    if model.detailsAreStale {
+                        Label("Stale quotas · last known values", systemImage: "clock.badge.exclamationmark")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    quotaRows(details, hybrid: true, stale: model.detailsAreStale)
+                } else if let failure = model.detailsFailure {
+                    Text(failure).font(.caption).foregroundStyle(.secondary)
+                } else if model.claudeDetails != nil {
+                    Text("Claude reported no additional quotas.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
         if model.needsClaudeAccess {
-            MenuButton(title: model.authorizingClaude ? "Waiting for Keychain…" : "Authorize Claude…",
+            let title = model.usesHybrid ? "Authorize quota details…" : "Authorize Claude…"
+            MenuButton(title: model.authorizingClaude ? "Waiting for Keychain…" : title,
                        systemImage: "key") { model.authorizeClaude() }
                 .disabled(model.claudeBusy)
         }
@@ -952,14 +1369,14 @@ struct UsagePopover: View {
                         .padding(.bottom, vendors.last == key ? 0 : 4)
                 }
             }
-        } else if model.needsClaudeAccess {
+        } else if model.needsClaudeAccess && !model.usesHybrid {
             Text("Claude needs Keychain access to read usage.").font(.caption)
         } else if let e = model.errorText {
             Label(e, systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
                 .font(.system(size: 12))
                 .fixedSize(horizontal: false, vertical: true)
-        } else {
+        } else if !model.usesStatusLine {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Loading…").foregroundStyle(.secondary)
@@ -978,27 +1395,7 @@ struct UsagePopover: View {
             WindowRow(name: "Monthly", pct: m.pct,
                       value: "\(m.pct)%", reset: m.reset, tint: tint(m.pct))
         }
-        if showSonnet, let sn = s.sonnet {
-            WindowRow(name: "Sonnet (7d)", pct: sn.pct,
-                      value: "\(sn.pct)%", reset: sn.reset, tint: tint(sn.pct))
-        }
-        if showModelQuotas {
-            ForEach(s.modelQuotas.filter { $0.name.lowercased() != "fable" }) { quota in
-                WindowRow(name: "\(quota.name) (7d)", pct: quota.window.pct,
-                          value: "\(quota.window.pct)%", reset: quota.window.reset,
-                          tint: tint(quota.window.pct))
-            }
-        }
-        let minimumProductPct = 2
-        let products = showBreakdown ? s.weeklyBreakdown.filter { $0.limitPct >= minimumProductPct } : []
-        let fable = showModelQuotas ? s.fable.flatMap { $0.pct >= minimumProductPct ? $0 : nil } : nil
-        if !products.isEmpty || fable != nil {
-            BreakdownSection(rows: products, fable: fable, tint: tint)
-        }
-        if showExtra, let e = s.extra {
-            WindowRow(name: "Extra usage", pct: e.pct,
-                      value: "\(e.spent) / \(e.limit)", reset: nil, tint: tint(e.pct))
-        }
+        quotaRows(s.details, hybrid: false, stale: false)
         if let cr = s.codeReview {
             WindowRow(name: "Code Review (7d)", pct: cr.pct,
                       value: "\(cr.pct)%", reset: cr.reset, tint: tint(cr.pct))
@@ -1012,8 +1409,42 @@ struct UsagePopover: View {
         }
     }
 
+    @ViewBuilder private func quotaRows(_ s: Snapshot.Details, hybrid: Bool, stale: Bool) -> some View {
+        if showSonnet, let sn = s.sonnet {
+            WindowRow(name: "Sonnet (7d)", pct: sn.pct,
+                      value: "\(sn.pct)%", reset: stale ? nil : sn.reset, tint: tint(sn.pct))
+        }
+        if showModelQuotas {
+            ForEach(s.modelQuotas.filter { $0.name.lowercased() != "fable" }) { quota in
+                WindowRow(name: "\(quota.name) (7d)", pct: quota.window.pct,
+                          value: "\(quota.window.pct)%", reset: stale ? nil : quota.window.reset,
+                          tint: tint(quota.window.pct))
+            }
+        }
+        let minimumProductPct = hybrid ? 0 : 2
+        let products = showBreakdown ? s.weeklyBreakdown.filter { $0.limitPct >= minimumProductPct } : []
+        let fable = showModelQuotas ? s.fable.flatMap { $0.pct >= minimumProductPct ? $0 : nil } : nil
+        if !products.isEmpty || fable != nil {
+            BreakdownSection(rows: products, fable: fable, stale: stale, tint: tint)
+        }
+        if showExtra, let e = s.extra {
+            WindowRow(name: "Extra usage", pct: e.pct,
+                      value: "\(e.spent) / \(e.limit)", reset: nil, tint: tint(e.pct))
+        }
+    }
+
     @ViewBuilder private var actions: some View {
         MenuButton(title: "Refresh now", systemImage: "arrow.clockwise") { model.refresh() }
+        if model.usesStatusLine {
+            MenuButton(title: "Quota details via Keychain",
+                       systemImage: model.usesHybrid ? "checkmark.circle.fill" : "circle") {
+                model.toggleClaudeDetails()
+            }
+            .disabled(model.authorizingClaude)
+        }
+        MenuButton(title: model.usesStatusLine ? "Use Keychain for all Claude usage…" : "Use Claude Code status line…",
+                   systemImage: model.usesStatusLine ? "key" : "terminal") { model.switchClaudeSource() }
+            .disabled(model.authorizingClaude)
         MenuButton(title: "Open TUI", systemImage: "terminal") { openTuiInTerminal() }
         MenuButton(title: "Open at Login",
                    systemImage: loginEnabled ? "checkmark.circle.fill" : "circle") {
