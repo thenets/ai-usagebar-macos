@@ -3,13 +3,25 @@
 All notable changes to **ai-usagebar-macos** are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-Release pages: <https://github.com/thenets/ai-usagebar-macos/releases>.
+Download signed releases from <https://dist.thenets.org/ai-usagebar/>.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-27
+
 ### Added
+- **Quota details via Keychain** adds silent product and model quota checks
+  to Claude's status line mode. A stale label marks the last known details
+  for up to 30 minutes if Keychain access expires.
+- **Use Claude Code status line…** shows weekly and five-hour usage in the
+  menu bar app without reading Claude credentials. Existing terminal status
+  commands keep their output.
 - When Claude or Codex credentials stop working, the menu bar keeps the last
   weekly percentage for up to 30 minutes and badges the affected logo with **!**.
+
+### Fixed
+- Release checks run the engine natively on Apple silicon to avoid a
+  Rosetta compatibility warning while still verifying both architectures.
 
 ## [1.0.0] - 2026-12-26
 
@@ -69,4 +81,5 @@ Release pages: <https://github.com/thenets/ai-usagebar-macos/releases>.
   [`claudebar`](https://github.com/mryll/claudebar) / `codexbar` by mryll.
 
 [Unreleased]: https://github.com/thenets/ai-usagebar-macos/commits/main
+[1.1.0]: https://dist.thenets.org/ai-usagebar/releases/1.1.0/AIUsageBar-1.1.0.dmg
 [1.0.0]: https://dist.thenets.org/ai-usagebar/
