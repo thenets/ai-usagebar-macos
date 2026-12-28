@@ -130,8 +130,13 @@ is idle.
 ### Add detailed quotas
 
 With the status line enabled, check **Quota details via Keychain** in the
-menu to use hybrid mode. The status line still supplies the menu bar value
-and both main gauges. The engine silently checks Claude's login for extra
+menu to use hybrid mode. While the status line has a weekly reading, the
+menu bar and weekly gauge show the percentage of the weekly limit used by
+**Claude Code**. If that product reading is missing or stale, both fall back
+to the status line’s weekly total. The reset countdown and five-hour gauge
+still come from the status line.
+
+The engine silently checks Claude's login for extra
 details, even when no recent status line reading is available. Claude Duet
 shows its contribution to the weekly limit. Fable has its own weekly quota.
 Hybrid mode shows all reported products and model quotas, including values

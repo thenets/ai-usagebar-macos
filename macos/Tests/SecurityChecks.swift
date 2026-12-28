@@ -148,12 +148,13 @@ struct SecurityChecks {
         assert(read(100)?.fiveHour == Window(pct: 0, reset: "1m"))
         assert(read(100)?.nextChange.timeIntervalSince1970 == 200)
         assert(read(200)?.fiveHour == nil)
-        assert(read(200)?.menuEntry == MenuBarEntry(vendor: "anthropic", pct: 42, disconnected: false))
+        let readings = UsageReadings(claudeSource: .statusLine)
+        assert(readings.statusWeekly(read(200))?.menuEntry == MenuBarEntry(vendor: "anthropic", pct: 42, disconnected: false))
         assert(read(1899)?.nextChange.timeIntervalSince1970 == 1900)
         assert(read(1900) == nil)
         try write(Data(#"{"observed_at":100,"five_hour":{"used_percentage":75,"resets_at":201}}"#.utf8))
         assert(read(200)?.fiveHour?.pct == 75)
-        assert(read(200)?.menuEntry == nil)
+        assert(readings.statusWeekly(read(200)) == nil)
         assert(read(201) == nil)
         for invalid in [
             "{}", "invalid", #"{"observed_at":100,"seven_day":{"used_percentage":101,"resets_at":500}}"#,
@@ -346,9 +347,11 @@ struct SecurityChecks {
         let start = ContinuousClock().now
         let claude = "anthropic"
         var readings = UsageReadings(claudeSource: .hybrid)
+        let status = ClaudeStatus(observedAt: .distantPast, weekly: Window(pct: 68, reset: "23h 9m"),
+                                  fiveHour: nil, nextChange: .distantFuture)
         func update(_ reading: EngineReading, at seconds: Int) {
             readings.apply(reading, vendor: claude, receivedAt: start + .seconds(seconds), interval: 30)
-            // The engine weekly value must never enter the menu or main panel.
+            // Hybrid mode never uses the engine's aggregate weekly value.
             assert(readings.snapshots[claude] == nil)
             assert(readings.menuBarEntries.allSatisfy { $0.vendor != claude })
         }
@@ -360,14 +363,36 @@ struct SecurityChecks {
                 "sonnet": ["utilization_pct": 12],
                 "fable": ["utilization_pct": 1],
                 "model_quotas": [["name": "Fable", "window": ["utilization_pct": 1]]],
-                "weekly_breakdown": [["key": "claude_duet", "name": "Claude Duet", "limit_pct": 1, "share_pct": 2]],
+                "weekly_breakdown": [
+                    ["key": "claude_duet", "name": "Claude Duet", "limit_pct": 1, "share_pct": 2],
+                    ["key": "claude_code", "name": "Claude Code", "limit_pct": 90, "share_pct": 98],
+                ],
             ],
         ]
         let live = EngineReading.decode(try JSONSerialization.data(withJSONObject: payload), vendor: claude)
         let denied = EngineReading.decode(Data(#"{"clear_snapshot":true,"keychain_required":true}"#.utf8), vendor: claude)
         update(denied, at: 0)
         assert(readings.needsClaudeAccess && readings.claudeDetails == nil && readings.nextExpiry == nil)
+        assert(readings.statusWeekly(status)?.pct == 68)
+        for (product, expected) in [
+            (#"{"key":"chats","name":"Chats","limit_pct":12}"#, 68),
+            (#"{"key":"claude_code","name":"Claude Code","share_pct":100}"#, 68),
+            (#"{"key":"claude_code","name":"Claude Code","limit_pct":0}"#, 0),
+        ] {
+            let data = Data("""
+            {"vendor":"anthropic","stale":false,"snapshot":{
+                "weekly":{"utilization_pct":99},"weekly_breakdown":[\(product)]}}
+            """.utf8)
+            update(EngineReading.decode(data, vendor: claude), at: 1)
+            assert(readings.claudeDetails != nil)
+            assert(readings.statusWeekly(status)?.pct == expected)
+            assert(readings.statusWeekly(status)?.menuEntry?.pct == (expected == 0 ? nil : expected))
+        }
         update(live, at: 1)
+        let weekly = readings.statusWeekly(status)
+        assert(weekly?.name == "Claude Code (7d)" && weekly?.pct == 90 && weekly?.reset == "23h 9m")
+        assert(weekly?.menuEntry == MenuBarEntry(vendor: claude, pct: 90, disconnected: false))
+        assert(readings.statusWeekly(nil) == nil)
         let details = readings.claudeDetails
         assert(details?.weeklyBreakdown.first?.name == "Claude Duet")
         assert(details?.weeklyBreakdown.first?.limitPct == 1 && details?.fable?.pct == 1)
@@ -375,6 +400,7 @@ struct SecurityChecks {
 
         update(denied, at: 10)
         assert(readings.needsClaudeAccess && readings.detailsAreStale && readings.claudeDetails == details)
+        assert(readings.statusWeekly(status)?.menuEntry?.pct == 68)
         update(denied, at: 1809)
         assert(readings.claudeDetails == details && readings.nextExpiry == start + .seconds(1810))
         readings.expire(at: start + .seconds(1810))
@@ -383,6 +409,7 @@ struct SecurityChecks {
         update(denied, at: 1812)
         update(live, at: 1813)
         assert(readings.claudeDetails == details && !readings.needsClaudeAccess && !readings.detailsAreStale)
+        assert(readings.statusWeekly(status)?.pct == 90)
         assert(readings.nextExpiry == start + .seconds(1873))
 
         for error in [EngineReading.credentialsError, .unavailable("Session changed")] {
@@ -395,6 +422,7 @@ struct SecurityChecks {
         // An upstream network fallback keeps its original 120-second limit.
         guard case .snapshot(let snapshot, _) = live else { preconditionFailure() }
         update(.snapshot(snapshot, staleAge: 110), at: 1820)
+        assert(readings.statusWeekly(status)?.pct == 68)
         update(denied, at: 1821)
         assert(readings.detailsAreStale && readings.nextExpiry == start + .seconds(1830))
         readings.expire(at: start + .seconds(1830))
@@ -404,6 +432,7 @@ struct SecurityChecks {
         readings.apply(codex, vendor: "openai", receivedAt: start + .seconds(1840), interval: 30)
         update(live, at: 1840)
         readings.switchClaude(to: .statusLine)
+        assert(readings.statusWeekly(status)?.pct == 68)
         update(live, at: 1841)
         update(denied, at: 1842)
         assert(readings.claudeDetails == nil && !readings.needsClaudeAccess)

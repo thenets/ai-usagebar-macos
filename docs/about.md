@@ -29,10 +29,12 @@ status command and saves only percentages and times. Send a message in
 Claude Code to update the reading. Each window disappears at reset or
 after 30 minutes without a new observation.
 
-Turn on **Quota details via Keychain** to add product usage such as Claude
-Duet and separate model quotas such as Fable. If access expires, the app
-marks those details stale for up to 30 minutes. Your main percentages
-continue to come from the status line.
+Turn on **Quota details via Keychain** to see how much of your weekly
+limit Claude Code has used, both next to the clock and in the weekly
+gauge. If that reading is missing or stale, both show the status line’s
+weekly total. You can also see usage by product and separate model quotas
+such as Fable. If access expires, the app marks those details stale for
+up to 30 minutes.
 
 The default mode reads Claude usage directly through your existing login.
 If macOS needs permission, choose **Authorize Claude…** or **Authorize quota

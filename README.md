@@ -24,9 +24,9 @@ external services.
 - **Claude without Keychain access** — choose **Use Claude Code status line…**
   to show weekly and five-hour limits from your terminal sessions.
   [Setup, freshness and limitations](macos/README.md#claude-code-status-line).
-- **Hybrid mode** — enable **Quota details via Keychain** to add Claude Duet,
-  Fable and other reported quotas while keeping the main percentages on the
-  status line. [How detailed quotas work](macos/README.md#add-detailed-quotas).
+- **Hybrid mode** — enable **Quota details via Keychain** to show Claude Code’s
+  weekly percentage in the menu bar and dropdown when available, alongside
+  Claude Duet, Fable and other [detailed quotas](macos/README.md#add-detailed-quotas).
 - **Dropdown** — native `Gauge` bars for each window, tinted by severity
   (green → yellow → orange → red at 50/75/90%), with reset countdowns. Plus
   **Refresh now**, **Open TUI**, **Open at Login**, and **Quit**.

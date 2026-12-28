@@ -12,7 +12,7 @@
 // Run:    ./ai-usagebar-menubar &      (or ./install-agent.sh for login start)
 // macOS:  13+ (Ventura) — MenuBarExtra + Gauge are 13.0 APIs.
 //
-// Claude can supplement status line totals with silent engine quota reads.
+// Claude can supplement status line readings with silent engine quota reads.
 // Codex always uses the normal engine.
 
 import SwiftUI
@@ -164,11 +164,12 @@ private func parseSnapshot(_ snap: [String: Any], vendor: String) -> Snapshot? {
 
     let weeklyBreakdown = (snap["weekly_breakdown"] as? [[String: Any]] ?? []).compactMap { row -> Snapshot.Share? in
         guard let name = row["name"] as? String,
-              !name.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+              !name.trimmingCharacters(in: .whitespaces).isEmpty,
+              let limitPct = int(row["limit_pct"]) else { return nil }
         return Snapshot.Share(key: row["key"] as? String ?? name,
                               name: name,
                               sharePct: int(row["share_pct"]) ?? 0,
-                              limitPct: int(row["limit_pct"]) ?? 0)
+                              limitPct: limitPct)
     }
 
     let extraDict = snap["extra"] as? [String: Any]
@@ -206,11 +207,6 @@ struct ClaudeStatus: Equatable {
     let weekly: Window?
     let fiveHour: Window?
     let nextChange: Date
-
-    var menuEntry: MenuBarEntry? {
-        guard let weekly, weekly.pct >= MenuBarEntry.minimumPercent else { return nil }
-        return MenuBarEntry(vendor: "anthropic", pct: weekly.pct, disconnected: false)
-    }
 
     private struct Export: Decodable {
         struct Limit: Decodable {
@@ -773,6 +769,17 @@ struct MenuBarEntry: Equatable {
     }
 }
 
+struct ClaudeWeekly {
+    let name: String
+    let pct: Int
+    let reset: String
+
+    var menuEntry: MenuBarEntry? {
+        guard pct >= MenuBarEntry.minimumPercent else { return nil }
+        return MenuBarEntry(vendor: "anthropic", pct: pct, disconnected: false)
+    }
+}
+
 // Each engine result has one destination and at most one deadline. Hybrid
 // details never enter the snapshots or held menu-bar percentages.
 struct UsageReadings {
@@ -801,6 +808,20 @@ struct UsageReadings {
     }
 
     var nextExpiry: ContinuousClock.Instant? { expirations.values.min() }
+
+    // The status line owns the window's lifetime and countdown. Only a fresh
+    // product reading can replace its percentage in the menu and popover.
+    func statusWeekly(_ status: ClaudeStatus?) -> ClaudeWeekly? {
+        guard let weekly = status?.weekly else { return nil }
+        if claudeSource == .hybrid, !detailsAreStale,
+           let code = claudeDetails?.weeklyBreakdown.first(where: {
+               $0.key == "claude_code" || $0.name == "Claude Code"
+           }) {
+            return ClaudeWeekly(name: "Claude Code (7d)", pct: code.limitPct, reset: weekly.reset)
+        }
+        return ClaudeWeekly(name: "Weekly (7d)", pct: weekly.pct, reset: weekly.reset)
+    }
+
     var menuBarEntries: [MenuBarEntry] {
         let live = snapshots.compactMap { vendor, snapshot -> MenuBarEntry? in
             guard snapshot.weekly.pct >= MenuBarEntry.minimumPercent else { return nil }
@@ -900,8 +921,9 @@ final class UsageModel: ObservableObject {
     var detailsAreStale: Bool { readings.detailsAreStale }
     var detailsFailure: String? { readings.failures["anthropic"] }
     var snapshots: [String: Snapshot] { readings.snapshots }
+    var statusWeekly: ClaudeWeekly? { readings.statusWeekly(status) }
     var menuBarEntries: [MenuBarEntry] {
-        guard let entry = status?.menuEntry else { return readings.menuBarEntries }
+        guard let entry = statusWeekly?.menuEntry else { return readings.menuBarEntries }
         return [entry] + readings.menuBarEntries
     }
     @Published private(set) var status: ClaudeStatus?
@@ -1323,8 +1345,8 @@ struct UsagePopover: View {
                 }
             }
             if let status = model.status {
-                if showWeekly, let weekly = status.weekly {
-                    WindowRow(name: "Weekly (7d)", pct: weekly.pct, value: "\(weekly.pct)%",
+                if showWeekly, let weekly = model.statusWeekly {
+                    WindowRow(name: weekly.name, pct: weekly.pct, value: "\(weekly.pct)%",
                               reset: weekly.reset, tint: tint(weekly.pct))
                 }
                 if let short = status.fiveHour {
