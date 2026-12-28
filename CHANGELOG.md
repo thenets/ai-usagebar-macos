@@ -7,6 +7,14 @@ Download signed releases from <https://dist.thenets.org/ai-usagebar/>.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-28
+
+### Fixed
+- With **Quota details via Keychain** enabled, the menu bar and weekly
+  gauge now match Claude Code’s percentage in the product breakdown.
+  Both fall back to the status line’s weekly total when Claude Code’s
+  reading is missing or stale.
+
 ## [1.1.0] - 2026-12-27
 
 ### Added
